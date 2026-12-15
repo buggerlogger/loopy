@@ -140,6 +140,8 @@ def check_token_parity(got_ids: list[int], ref_ids: list[int]) -> dict[str, Any]
             "matched_total": 0,
             "compared": 0,
             "first_mismatch_idx": None,
+            "got_len": len(got_ids),
+            "ref_len": 0,
             "note": "missing reference tokens",
         }
     n_cmp = min(len(got_ids), len(ref_ids))
@@ -162,9 +164,63 @@ def check_token_parity(got_ids: list[int], ref_ids: list[int]) -> dict[str, Any]
     return res
 
 
+def score_prompt_rounds(
+    entries: list[dict[str, Any]], ref_ids: list[int], max_tokens: int, expected_rounds: int
+) -> dict[str, Any]:
+    """Report the first failing round. Only the requested budget can shorten the reference."""
+    reference = ref_ids[:max_tokens]
+    if not entries or len(entries) != expected_rounds:
+        result = check_token_parity([], reference)
+        result["note"] = f"expected {expected_rounds} rounds, found {len(entries)}"
+        return result
+    for entry in entries:
+        got = [int(t) for t in entry.get("token_ids") or []]
+        result = check_token_parity(got, reference)
+        if not result["exact_match"]:
+            return result
+    return result
+
+
+def score_batch_slots(
+    entries: list[dict[str, Any]], refs: dict[str, list[int]], max_tokens: int, batch_size: int
+) -> dict[str, Any]:
+    """Count every scheduled slot, including missing outputs and missing references."""
+    passed = total = 0
+    first = None
+    for round_number, entry in enumerate(entries, 1):
+        streams = entry.get("streams") or []
+        expected = batch_size or len(streams)
+        seen = set()
+        for index, stream in enumerate(streams):
+            slot = stream.get("slot", index)
+            pid = stream.get("prompt_id")
+            got = [int(t) for t in stream.get("token_ids") or []]
+            parity = check_token_parity(got, (refs.get(pid) or [])[:max_tokens])
+            if not isinstance(slot, int) or slot not in range(expected) or slot in seen:
+                parity.update(exact_match=False, note="invalid or duplicate batch slot")
+            else:
+                seen.add(slot)
+            if parity["exact_match"]:
+                passed += 1
+            elif first is None:
+                first = {"slot": slot, "prompt_id": pid, "round": round_number, **parity}
+        total += max(expected, len(streams))
+        if len(seen) < expected and first is None:
+            missing = next(slot for slot in range(expected) if slot not in seen)
+            first = {"round": round_number, "slot": missing, "note": "missing batch slot"}
+    return {
+        "passed_slots": passed,
+        "total_slots": total,
+        "all_pass": total > 0 and passed == total and first is None,
+        "first_failure": first,
+    }
+
+
 def format_parity_label(p: dict[str, Any]) -> str:
-    if p.get("compared", 0) == 0:
+    if not p.get("ref_len", p.get("compared", 0)):
         return "NO_REF"
+    if p.get("note"):
+        return f"FAIL {p['note']}"
     if p["exact_match"]:
         return f"PASS {p['matched_prefix']}/{p['ref_len']}"
     idx = p["first_mismatch_idx"]
@@ -219,7 +275,9 @@ def check_reference_parity(
     """
     if not ref_prompt:
         return {"status": "no_ref"}
-    ref_ids = [int(t) for t in ref_prompt.get("token_ids", [])]
+    ref_ids = [int(t) for t in ref_prompt.get("token_ids") or []]
+    if not ref_ids:
+        return {"status": "no_ref"}
     ref_prompt_ids = ref_prompt.get("prompt_token_ids") or []
     if got_prompt_ids and ref_prompt_ids and list(got_prompt_ids) != list(ref_prompt_ids):
         return {"status": "prompt_mismatch"}
@@ -574,8 +632,11 @@ def run_single_stream_suite(
             }
 
     prompt_summary: dict[str, Any] = {}
-    all_parity_ok = True
+    all_parity_ok = skip_prompts or bool(prompt_ids and loopy_specs and rounds > 0)
     for pid in prompt_ids:
+        if not skip_prompts:
+            for spec in loopy_specs:
+                prompt_samples[pid].setdefault(f"loopy:{spec}", [])
         prompt_summary[pid] = {}
         ref_key = f"greedy_{max_tokens}_token_ids"
         ref_ids: list[int] = list(baseline_refs.get(pid, {}).get(ref_key, []))
@@ -583,7 +644,7 @@ def run_single_stream_suite(
             live_none = prompt_samples.get(pid, {}).get("llama:none", [])
             if live_none:
                 ref_ids = live_none[0]["token_ids"]
-            elif "greedy_128_token_ids" in baseline_refs.get(pid, {}):
+            elif max_tokens <= 128 and "greedy_128_token_ids" in baseline_refs.get(pid, {}):
                 ref_ids = baseline_refs[pid]["greedy_128_token_ids"][:max_tokens]
             else:
                 loopy_off = prompt_samples.get(pid, {}).get("loopy:off", [])
@@ -593,24 +654,15 @@ def run_single_stream_suite(
         ref_prompt_ids: list[int] = list(baseline_refs.get(pid, {}).get("prompt_token_ids", []))
 
         for label, entries in prompt_samples.get(pid, {}).items():
-            parities = [
-                check_token_parity(
-                    e["token_ids"],
-                    ref_ids[: len(e["token_ids"])]
-                    if ref_ids and len(ref_ids) >= len(e["token_ids"])
-                    else ref_ids,
-                )
-                for e in entries
-            ]
-            parity = next(
-                (p for p in parities if not p["exact_match"]),
-                parities[0] if parities else check_token_parity([], ref_ids),
-            )
-            if label.startswith("loopy:") and parity.get("compared", 0) > 0 and not parity["exact_match"]:
+            expected_rounds = rounds if label.startswith("loopy:") else len(entries)
+            parity = score_prompt_rounds(entries, ref_ids, max_tokens, expected_rounds)
+            if label.startswith("loopy:") and not parity["exact_match"]:
                 all_parity_ok = False
             prompt_tok_match = None
             if ref_prompt_ids and entries and all(e["prompt_token_ids"] for e in entries):
                 prompt_tok_match = all(e["prompt_token_ids"] == ref_prompt_ids for e in entries)
+                if label.startswith("loopy:") and not prompt_tok_match:
+                    all_parity_ok = False
 
             prompt_summary[pid][label] = {
                 "prompt_tokens": entries[0]["prompt_tokens"] if entries else 0,
@@ -718,46 +770,26 @@ def run_batch_suite(
         raw_rounds.append(round_rec)
 
     summary_modes: dict[str, Any] = {}
-    all_batch_parity_ok = True
+    all_batch_parity_ok = False
     ref_key = f"greedy_{max_tokens}_token_ids"
-
-    # Build a final fallback map from live batch runs if neither baseline_refs nor
-    # single-stream fallback_refs contain tokens for a prompt_id (e.g. --skip-prompts
-    # on a remote machine without llama_baseline.json).
-    batch_live_refs: dict[str, list[int]] = {}
-    ref_source_entries = samples.get(llama_label) or samples.get(loopy_label) or []
-    for entry in ref_source_entries:
-        for stream in entry.get("streams", []):
-            pid = stream.get("prompt_id")
-            toks = [int(t) for t in (stream.get("token_ids") or [])]
-            if pid and toks and pid not in batch_live_refs:
-                batch_live_refs[pid] = toks
+    refs = dict(fallback_refs or {})
+    for pid, row in baseline_refs.items():
+        ids = row.get(ref_key) or (row.get("greedy_128_token_ids") if max_tokens <= 128 else None)
+        if ids:
+            refs[pid] = ids
+    # In a batch-only interleaved run, llama can still provide an independent
+    # reference. Never use a loopy batch as evidence for its own correctness.
+    live_llama = {}
+    for entry in samples.get(llama_label, []):
+        for stream in entry.get("streams") or []:
+            if stream.get("prompt_id") and stream.get("token_ids"):
+                live_llama.setdefault(stream["prompt_id"], stream["token_ids"])
 
     for label, entries in samples.items():
-        slot_passes = 0
-        total_slots = 0
-        first_fail = None
-        for entry in entries:
-            for stream in entry.get("streams", []):
-                pid = stream.get("prompt_id")
-                ref_ids = list(baseline_refs.get(pid, {}).get(ref_key, []))
-                if not ref_ids and "greedy_128_token_ids" in baseline_refs.get(pid, {}):
-                    ref_ids = baseline_refs[pid]["greedy_128_token_ids"][:max_tokens]
-                if not ref_ids and fallback_refs and pid in fallback_refs:
-                    ref_ids = list(fallback_refs[pid])[:max_tokens]
-                if not ref_ids and pid in batch_live_refs:
-                    ref_ids = list(batch_live_refs[pid])[:max_tokens]
-                got_ids = [int(t) for t in (stream.get("token_ids") or [])]
-                if ref_ids:
-                    total_slots += 1
-                    p = check_token_parity(got_ids, ref_ids[: len(got_ids)] if len(ref_ids) >= len(got_ids) else ref_ids)
-                    if p["exact_match"]:
-                        slot_passes += 1
-                    else:
-                        if first_fail is None:
-                            first_fail = {"slot": stream.get("slot"), "prompt_id": pid, **p}
-                        if label.startswith("loopy:"):
-                            all_batch_parity_ok = False
+        references = {**live_llama, **refs} if label == loopy_label else refs
+        slot_parity = score_batch_slots(entries, references, max_tokens, batch_size)
+        if label == loopy_label:
+            all_batch_parity_ok = slot_parity["all_pass"] and len(entries) == rounds
 
         summary_modes[label] = {
             "batch_size": batch_size,
@@ -783,16 +815,12 @@ def run_batch_suite(
             "mean_ttft_ms": summarize([float(e.get("mean_ttft_ms", 0.0)) for e in entries]),
             "eff_gb_s": summarize([float(e.get("eff_gb_s", 0.0)) for e in entries]),
             "peak_rss_bytes": summarize([float(e.get("peak_rss_bytes", 0.0)) for e in entries]),
-            "slot_parity": {
-                "passed_slots": slot_passes,
-                "total_slots": total_slots,
-                "all_pass": (total_slots > 0 and slot_passes == total_slots),
-                "first_failure": first_fail,
-            },
+            "slot_parity": slot_parity,
         }
 
     return {
         "batch_size": batch_size,
+        "rounds": rounds,
         "all_loopy_batch_parity_pass": all_batch_parity_ok,
         "modes": summary_modes,
         "raw_rounds": raw_rounds,
@@ -858,54 +886,90 @@ def append_prompts_md(lines: list[str], title: str, prompt_table: dict[str, Any]
 
 
 def single_stream_refs(summary: dict[str, Any], label: str) -> dict[str, list[int]]:
-    """Token ids of the first round that has single-stream rows for `label`."""
+    """First available single-stream reference for each prompt in a saved run."""
+    refs = {}
     for rnd in summary.get("raw_rounds") or []:
-        rows = (rnd.get("prompts") or {}).get(label) or []
-        refs = {r["id"]: [int(t) for t in r.get("token_ids") or []] for r in rows if r.get("id")}
-        if refs:
-            return refs
-    return {}
+        for row in (rnd.get("prompts") or {}).get(label) or []:
+            if row.get("id") and row.get("token_ids"):
+                refs.setdefault(row["id"], [int(t) for t in row["token_ids"]])
+    return refs
+
+
+def rescore_prompt_parity(
+    summary: dict[str, Any], reference_label: str, baseline: dict[str, list[int]] | None = None
+) -> None:
+    refs = single_stream_refs(summary, reference_label) if baseline is None else baseline
+    budget = int(summary.get("max_tokens", 128))
+    rounds = [r for r in summary.get("raw_rounds") or [] if r.get("order") != "stored_llama"]
+    for pid, modes in (summary.get("prompts") or {}).items():
+        for label, stats in modes.items():
+            if not label.startswith("loopy:"):
+                continue
+            rows = []
+            for rnd in rounds:
+                matches = [
+                    row for row in (rnd.get("prompts") or {}).get(label, [])
+                    if row.get("id") == pid
+                ]
+                if len(matches) == 1:
+                    rows.append(matches[0])
+            stats["parity"] = score_prompt_rounds(
+                rows, refs.get(pid, []), budget, int(summary.get("rounds", len(rounds)))
+            )
+    summary["parity_reference"] = f"live {reference_label}" if baseline is None else reference_label
+    refresh_parity_summary(summary)
+
+
+def refresh_parity_summary(summary: dict[str, Any]) -> None:
+    """Recalculate overall flags after replacing data or changing the comparison reference."""
+    batches = summary.get("batches") or ([summary["batch"]] if summary.get("batch") else [])
+    if batches:
+        summary["batch"] = batches[0]
+    prompt_checks = [
+        stats.get("parity", {}).get("exact_match", False)
+        and stats.get("prompt_tokens_exact_match") is not False
+        for modes in (summary.get("prompts") or {}).values()
+        for label, stats in modes.items() if label.startswith("loopy:")
+    ]
+    batch_checks = [batch.get("all_loopy_batch_parity_pass", False) for batch in batches]
+    checks = prompt_checks + batch_checks
+    passed = bool(checks) and all(checks)
+    summary["all_q4_greedy_parity_pass"] = passed
+    q2 = summary.get("q2_k")
+    summary["all_loopy_greedy_parity_pass"] = passed and (
+        q2 is None or q2.get("all_loopy_greedy_parity_pass", False)
+    )
 
 
 def rescore_batch_parity_single(summary: dict[str, Any]) -> None:
-    """Slot parity against each engine's own single-stream greedy output: loopy slots against
-    `loopy:off`, llama.cpp slots against `llama:none`. Used when llama.cpp itself is not the
-    parity target (Mac mode, where it diverges from the f64 reference)."""
-    refs = {"loopy": single_stream_refs(summary, "loopy:off"), "llama": single_stream_refs(summary, "llama:none")}
-    max_tokens = int(summary.get("max_tokens") or 128)
+    """Compare every slot with that engine's own single-stream greedy output."""
+    rescore_batch_parity(summary, None)
+
+
+def rescore_batch_parity(summary: dict[str, Any], common: dict[str, list[int]] | None) -> None:
+    labels = {"loopy": "loopy:off", "llama": "llama:none"}
+    refs = {engine: single_stream_refs(summary, label) for engine, label in labels.items()}
+    max_tokens = int(summary.get("max_tokens", 128))
     for batch in summary.get("batches") or ([summary["batch"]] if summary.get("batch") else []):
-        all_ok = True
+        rounds = batch.get("raw_rounds") or []
+        checks = []
         for label, st in (batch.get("modes") or {}).items():
-            ref_map = refs.get(label.split(":", 1)[0]) or {}
-            passed = total = 0
-            first_fail = None
-            for rnd in batch.get("raw_rounds") or []:
-                entry = rnd.get(label)
-                if not entry:
-                    continue
-                for stream in entry.get("streams", []):
-                    pid = stream.get("prompt_id")
-                    ref_ids = ref_map.get(pid, [])[:max_tokens]
-                    if not ref_ids:
-                        continue
-                    got = [int(t) for t in (stream.get("token_ids") or [])]
-                    total += 1
-                    p = check_token_parity(got, ref_ids[: len(got)] if len(ref_ids) >= len(got) else ref_ids)
-                    if p["exact_match"]:
-                        passed += 1
-                    elif first_fail is None:
-                        first_fail = {"slot": stream.get("slot"), "prompt_id": pid, **p}
-            st["slot_parity"] = {
-                "reference": "own single-stream greedy",
-                "passed_slots": passed,
-                "total_slots": total,
-                "all_pass": total > 0 and passed == total,
-                "first_failure": first_fail,
-            }
-            if label.startswith("loopy:") and not st["slot_parity"]["all_pass"]:
-                all_ok = False
-        batch["all_loopy_batch_parity_pass"] = all_ok
-    summary["batch_parity_reference"] = "single"
+            engine = label.split(":", 1)[0]
+            entries = [rnd.get(label) or {} for rnd in rounds]
+            if engine == "loopy":
+                expected = int(batch.get("rounds", summary.get("rounds", len(entries))))
+                entries.extend({} for _ in range(expected - len(entries)))
+            parity = score_batch_slots(
+                entries, refs.get(engine, {}) if common is None else common,
+                max_tokens, int(batch.get("batch_size", 0)),
+            )
+            parity["reference"] = labels.get(engine, "unknown") if common is None else "baseline"
+            st["slot_parity"] = parity
+            if engine == "loopy":
+                checks.append(parity["all_pass"])
+        batch["all_loopy_batch_parity_pass"] = bool(checks) and all(checks)
+    summary["batch_parity_reference"] = "single" if common is None else "baseline"
+    refresh_parity_summary(summary)
 
 
 def build_markdown_report(summary: dict[str, Any]) -> str:
@@ -1041,8 +1105,22 @@ def rescore(args: argparse.Namespace) -> int:
         print("no usable precision reference; nothing to rescore", file=sys.stderr)
         return 1
     attach_precision_reference(summary, ref, args.near_tie)
-    if args.batch_parity_ref == "single":
-        rescore_batch_parity_single(summary)
+    reference = summary.get("parity_reference") or "live llama:none"
+    if args.baseline_json is not None:
+        data = json.loads(args.baseline_json.read_text(encoding="utf-8"))
+        budget = int(summary["max_tokens"])
+        refs = {
+            pid: row.get(f"greedy_{budget}_token_ids") or (
+                row.get("greedy_128_token_ids", []) if budget <= 128 else []
+            )
+            for pid, row in (data.get("reference_prompts") or {}).items()
+        }
+        rescore_prompt_parity(summary, str(args.baseline_json), refs)
+    else:
+        label = "loopy:off" if reference == "live loopy:off" else "llama:none"
+        refs = single_stream_refs(summary, label)
+        rescore_prompt_parity(summary, label)
+    rescore_batch_parity(summary, None if args.batch_parity_ref == "single" else refs)
     out_json = args.rescore.with_suffix(".rescored.json")
     out_md = args.rescore.with_suffix(".rescored.md")
     md_text = build_markdown_report(summary)
@@ -1051,7 +1129,7 @@ def rescore(args: argparse.Namespace) -> int:
         json.dump(summary, f, indent=2)
     print(md_text)
     print(f"Saved {out_md} and {out_json}", file=sys.stderr)
-    return 0
+    return 0 if summary["all_loopy_greedy_parity_pass"] else 2
 
 
 def main() -> int:
@@ -1182,6 +1260,8 @@ def main() -> int:
         default=REPO_ROOT / "bench/results/comparison.json",
     )
     args = parser.parse_args()
+    if args.rounds < 1 or args.max_tokens < 1:
+        parser.error("--rounds and --max-tokens must be positive for token parity")
 
     if args.rescore is not None:
         return rescore(args)
@@ -1313,17 +1393,10 @@ def main() -> int:
 
     # Extract live single-stream reference tokens (llama:none preferred, else loopy:off)
     # so batch slot parity works even when baseline_json is absent on remote hosts.
-    live_single_refs: dict[str, list[int]] = {}
-    for rnd in main_res.get("raw_rounds") or []:
-        r_prompts = rnd.get("prompts") or {}
-        src_rows = r_prompts.get("llama:none") or r_prompts.get("loopy:off") or []
-        for row in src_rows:
-            pid = row.get("id")
-            toks = [int(t) for t in (row.get("token_ids") or [])]
-            if pid and toks and pid not in live_single_refs:
-                live_single_refs[pid] = toks
-        if live_single_refs:
-            break
+    live_single_refs = {
+        **single_stream_refs(main_res, "loopy:off"),
+        **single_stream_refs(main_res, "llama:none"),
+    }
 
     batch_results: list[dict[str, Any]] = []
     for batch_size in batch_sizes:
@@ -1407,12 +1480,7 @@ def main() -> int:
     )
     if args.batch_parity_ref == "single" and batch_results:
         rescore_batch_parity_single(summary)
-        batch_ok = all(b["all_loopy_batch_parity_pass"] for b in batch_results)
-        all_parity_ok = main_res["all_loopy_greedy_parity_pass"] and batch_ok and (
-            q2_res is None or q2_res["all_loopy_greedy_parity_pass"]
-        )
-        summary["all_q4_greedy_parity_pass"] = main_res["all_loopy_greedy_parity_pass"] and batch_ok
-        summary["all_loopy_greedy_parity_pass"] = all_parity_ok
+        all_parity_ok = summary["all_loopy_greedy_parity_pass"]
 
     md_text = build_markdown_report(summary)
     args.out_md.parent.mkdir(parents=True, exist_ok=True)
@@ -1423,6 +1491,8 @@ def main() -> int:
 
     print(md_text)
     print(f"Saved {args.out_md} and {args.out_json}", file=sys.stderr)
+    if not all_parity_ok:
+        print("Token parity failed or a reference is missing. Include --specs off for a local baseline.", file=sys.stderr)
     return 0 if all_parity_ok else 2
 
 
