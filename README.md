@@ -52,6 +52,16 @@ Set `LOOPY_MODELS_DIR` for a custom cache path and `HF_TOKEN` for gated Hugging 
 
 ![loopy embedded Web UI](docs/web_ui.png)
 
+### Windows CUDA builds
+
+Use the x64 Developer PowerShell for Visual Studio 2022 with the C++ build tools, the MSVC Rust toolchain, and CUDA Toolkit 12.9. Set `CUDA_PATH` to the toolkit directory and put its `bin` on `PATH` for the CUDA runtime and cuBLAS. Select your GPU architecture explicitly. This example targets an RTX 3050.
+
+```powershell
+$env:LOOPY_CUDA_ARCHS = "86"
+cargo build --locked --release -p loopy-cli
+.\target\release\loopy.exe --help
+```
+
 ## Docker
 
 `Dockerfile` builds a multi-arch CUDA 12.9 binary for `LOOPY_CUDA_ARCHS=80,86,89,90,120a` onto `nvidia/cuda:12.9.2-runtime-ubuntu24.04`.

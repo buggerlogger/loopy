@@ -118,6 +118,8 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let kernels_dir = manifest_dir.join("kernels");
+    let msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    let obj_ext = if msvc { "obj" } else { "o" };
     for var in ["PATH", "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS", "NVCC_CCBIN"] {
         println!("cargo:rerun-if-env-changed={var}");
     }
@@ -199,7 +201,7 @@ fn main() {
     let mut stale: Vec<(&str, PathBuf, PathBuf)> = Vec::new();
     for &file in &cu_files {
         let src = kernels_dir.join(file);
-        let obj = out_dir.join(format!("{file}.o"));
+        let obj = out_dir.join(format!("{file}.{obj_ext}"));
         let src_mtime = fs::metadata(&src)
             .and_then(|md| md.modified())
             .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -211,7 +213,11 @@ fn main() {
         objs.push(obj);
     }
 
-    let archive = out_dir.join("libloopy_cuda_kernels.a");
+    let archive = out_dir.join(if msvc {
+        "loopy_cuda_kernels.lib"
+    } else {
+        "libloopy_cuda_kernels.a"
+    });
     let any_rebuilt = !stale.is_empty();
     if any_rebuilt {
         // Until all objects and the archive are published, a retry (even with
@@ -244,7 +250,7 @@ fn main() {
                             .arg("--threads")
                             .arg(&nvcc_threads)
                             .arg("-Xcompiler")
-                            .arg("-fPIC")
+                            .arg(if msvc { "/MD" } else { "-fPIC" })
                             .arg(format!("-I{}", kernels_dir.display()));
                         for g in &gencodes {
                             cmd.arg(g);
@@ -261,7 +267,7 @@ fn main() {
                         if *file == "inkling2.cu" && ink2_trig_rt {
                             cmd.arg("-DINK2_TRIG_RUNTIME");
                         }
-                        let tmp = obj.with_extension("tmp.o");
+                        let tmp = obj.with_extension(format!("tmp.{obj_ext}"));
                         cmd.arg(src).arg("-o").arg(&tmp);
                         let status = cmd
                             .status()
@@ -288,17 +294,21 @@ fn main() {
         })
     });
     if any_rebuilt || archive_stale {
-        let tmp = archive.with_extension("tmp.a");
+        let tmp = archive.with_extension(if msvc { "tmp.lib" } else { "tmp.a" });
         if tmp.exists() {
             fs::remove_file(&tmp).expect("failed to clear incomplete CUDA archive");
         }
-        let mut ar_cmd = Command::new("ar");
-        ar_cmd.arg("rcs").arg(&tmp);
+        let mut ar_cmd = Command::new(if msvc { "lib.exe" } else { "ar" });
+        if msvc {
+            ar_cmd.arg("/NOLOGO").arg(format!("/OUT:{}", tmp.display()));
+        } else {
+            ar_cmd.arg("rcs").arg(&tmp);
+        }
         for obj in &objs {
             ar_cmd.arg(obj);
         }
-        let ar_status = ar_cmd.status().expect("failed to invoke ar");
-        assert!(ar_status.success(), "ar failed archiving CUDA objects");
+        let ar_status = ar_cmd.status().expect("failed to invoke CUDA object archiver");
+        assert!(ar_status.success(), "failed archiving CUDA objects");
         fs::rename(tmp, &archive).expect("failed to publish CUDA archive");
     }
     if any_rebuilt {
@@ -308,6 +318,13 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     for var in ["CUDA_HOME", "CUDA_PATH"] {
         if let Ok(base) = env::var(var) {
+            if msvc {
+                let lib = PathBuf::from(&base).join("lib").join("x64");
+                if lib.exists() {
+                    println!("cargo:rustc-link-search=native={}", lib.display());
+                }
+                continue;
+            }
             let lib64 = PathBuf::from(&base).join("lib64");
             if lib64.exists() {
                 println!("cargo:rustc-link-search=native={}", lib64.display());
@@ -326,5 +343,7 @@ fn main() {
     println!("cargo:rustc-link-lib=static=loopy_cuda_kernels");
     println!("cargo:rustc-link-lib=dylib=cudart");
     println!("cargo:rustc-link-lib=dylib=cublas");
-    println!("cargo:rustc-link-lib=dylib=stdc++");
+    if !msvc {
+        println!("cargo:rustc-link-lib=dylib=stdc++");
+    }
 }
