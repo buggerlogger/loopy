@@ -866,7 +866,7 @@ pub async fn chat_completions(
     }
 
     let timeout = Duration::from_secs(state.timeout_secs);
-    let parser = AssistantOutputParser::new(initially_thinking, tool_schemas);
+    let parser = AssistantOutputParser::for_arch(state.arch, initially_thinking, tool_schemas);
 
     if stream {
         let sse = stream_openai_chat_sse(
@@ -1679,7 +1679,7 @@ pub async fn anthropic_messages(
     }
 
     let timeout = Duration::from_secs(state.timeout_secs);
-    let parser = AssistantOutputParser::new(initially_thinking, tool_schemas);
+    let parser = AssistantOutputParser::for_arch(state.arch, initially_thinking, tool_schemas);
 
     if stream {
         return stream_anthropic_sse(rx, msg_id, req_model, input_tokens, timeout, parser).into_response();
@@ -2137,6 +2137,51 @@ mod tests {
             assert!(prompt.contains(&format!("Thinking effort level: {expected}<|end_message|>")), "{prompt}");
             assert!(prompt.contains("<|content_text|>Hello<|end_message|>"), "{prompt}");
         }
+    }
+
+    #[tokio::test]
+    async fn inkling_control_tokens_separate_reasoning_from_answers_in_both_protocols() {
+        let (state, jobs) = inkling_state("template");
+        let tokenizer = state.tokenizer.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            let raw = concat!(
+                "<|message_model|><|content_thinking|>draft<|end_message|>",
+                "<|message_model|><|content_text|>answer<|end_message|>",
+            );
+            let tokens = tokenizer.encode(raw, false).unwrap();
+            assert!(tokens.contains(&tokenizer.token_to_id("<|content_thinking|>").unwrap()));
+            for _ in 0..2 {
+                let job = jobs.recv_timeout(Duration::from_secs(2)).unwrap();
+                let mut decoder = crate::common::inkling2_decoder(&tokenizer, job.preserve_special_tags);
+                for &id in &tokens {
+                    job.tx.send(StreamEvent::Delta(decoder.push(id))).unwrap();
+                }
+                job.tx.send(done_event()).unwrap();
+            }
+        });
+        let chat = chat_completions(State(state.clone()), Json(chat_request(json!({})))).await;
+        let body = axum::body::to_bytes(chat.into_body(), usize::MAX).await.unwrap();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        let message = &json["choices"][0]["message"];
+        assert_eq!(message["content"], "answer", "{json}");
+        assert_eq!(message["reasoning_content"], "draft", "{json}");
+
+        let req = serde_json::from_value(json!({
+            "messages": [{"role":"user","content":"Hello"}], "stream": true
+        })).unwrap();
+        let ant = anthropic_messages(State(state), HeaderMap::new(), Json(req)).await;
+        let body = axum::body::to_bytes(ant.into_body(), usize::MAX).await.unwrap();
+        let text = String::from_utf8_lossy(&body);
+        let mut thinking = String::new();
+        let mut answer = String::new();
+        for line in text.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            let event: Value = serde_json::from_str(line).unwrap();
+            thinking.push_str(event["delta"]["thinking"].as_str().unwrap_or_default());
+            answer.push_str(event["delta"]["text"].as_str().unwrap_or_default());
+        }
+        assert_eq!(thinking, "draft", "{text}");
+        assert_eq!(answer, "answer", "{text}");
+        worker.await.unwrap();
     }
 
     fn parser() -> AssistantOutputParser {

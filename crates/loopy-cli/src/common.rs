@@ -243,6 +243,15 @@ pub fn detect_model_arch(model_path: &Path) -> anyhow::Result<ModelArch> {
     detect_prompt_arch(model_path, false)
 }
 
+/// Keep the block boundaries until the response parser has separated the channels.
+pub fn inkling2_decoder(tokenizer: &Tokenizer, chat: bool) -> loopy_gguf::TokenStreamDecoder<'_> {
+    if chat {
+        tokenizer.stream_decoder_preserving(loopy_gguf::INKLING2_RESPONSE_TAGS)
+    } else {
+        tokenizer.stream_decoder(true)
+    }
+}
+
 pub fn check_chat_support(arch: ModelArch, has_template: bool) -> Result<(), &'static str> {
     if arch == ModelArch::Inkling2 && !has_template {
         return Err("This Inkling 2 model has no chat template. Use a raw prompt with --prompt or /v1/completions.");

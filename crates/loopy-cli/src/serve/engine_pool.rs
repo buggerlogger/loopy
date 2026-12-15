@@ -1452,7 +1452,7 @@ fn run_inkling2_single_job(
         prefix_cache: false,
     };
 
-    let mut decoder = make_decoder(tokenizer, job.preserve_special_tags);
+    let mut decoder = crate::common::inkling2_decoder(tokenizer, job.preserve_special_tags);
     let mut stop_buf = StopBuffer::new(job.stop_sequences.clone());
     let mut stopped_early: Option<String> = None;
     let mut emitted_tokens = 0usize;
@@ -1591,7 +1591,7 @@ fn run_inkling2_batch_drain(
                         continue;
                     }
 
-                    let mut decoder = make_decoder(tokenizer, job.preserve_special_tags);
+                    let mut decoder = crate::common::inkling2_decoder(tokenizer, job.preserve_special_tags);
                     let mut stop_buf = StopBuffer::new(job.stop_sequences);
                     let piece = decoder.push(first_tok);
                     let mut stopped: Option<String> = None;
