@@ -36,6 +36,8 @@
 //!   `LOOPY_INKLING2_PREFILL_FP4=tier`    NVFP4 expert activations: `int` (default), `nvfp4` or
 //!                                        `nvfp4x2`. The FP4 tiers need an sm_120a build and
 //!                                        fall back to `int` elsewhere.
+//!   LOOPY_INKLING2_PREFILL_FA_SPLIT      use hi/lo query and relative-bias planes in flash
+//!                                        attention (default on for int, off for FP4 tiers)
 //!   `LOOPY_INKLING2_FP4_SF_SWAP=1`       swap the two lanes that feed the FP4 MMA weight scales
 //!                                        (a switch for the first box run, see the .cu)
 //!   `LOOPY_INKLING2_PREFILL_PROFILE=1`   sync after every stage and keep per-stage times
@@ -223,11 +225,13 @@ struct PfProfile {
     count: [u64; STAGE_NAMES.len()],
 }
 
+fn env_override(name: &str) -> Option<bool> {
+    let v = std::env::var(name).ok()?;
+    (!v.trim().is_empty()).then(|| v.trim() != "0")
+}
+
 fn env_flag(name: &str, default: bool) -> bool {
-    match std::env::var(name) {
-        Ok(v) if !v.trim().is_empty() => v.trim() != "0",
-        _ => default,
-    }
+    env_override(name).unwrap_or(default)
 }
 
 fn env_usize(name: &str) -> Option<usize> {
@@ -955,7 +959,7 @@ pub struct Inkling2FastPrefill {
     ctrl_batch: bool,
     moe_persist: bool,
     fuse_combine: bool,
-    fa_split: bool,
+    fa_split_override: Option<bool>,
     fa_gqa3: bool,
     fa_fuse_quant: bool,
     use_graph: bool,
@@ -1028,10 +1032,6 @@ impl Inkling2FastPrefill {
             Ok(ref v) if v == "int8" || v == "1" => Some(true),
             _ => None,
         };
-        let bf16_split_override = match std::env::var("LOOPY_INKLING2_PREFILL_BF16_SPLIT") {
-            Ok(v) if !v.trim().is_empty() => Some(v.trim() != "0"),
-            _ => None,
-        };
         let chunk = match env_usize("LOOPY_INKLING2_PREFILL_CHUNK") {
             Some(c) => c.clamp(1, MAX_CHUNK),
             None => Self::default_chunk(&cfg, needs, tier),
@@ -1046,12 +1046,12 @@ impl Inkling2FastPrefill {
             tier,
             fp4_flags: u32::from(env_flag("LOOPY_INKLING2_FP4_SF_SWAP", false)),
             q8_int8_override,
-            bf16_split_override,
+            bf16_split_override: env_override("LOOPY_INKLING2_PREFILL_BF16_SPLIT"),
             dense_fp4: env_flag("LOOPY_INKLING2_DENSE_FP4", true),
             ctrl_batch: env_flag("LOOPY_INKLING2_PREFILL_CTRL_BATCH", true),
             moe_persist: env_flag("LOOPY_INKLING2_PREFILL_MOE_PERSIST", true),
             fuse_combine: env_flag("LOOPY_INKLING2_PREFILL_FUSE_COMBINE", true),
-            fa_split: env_flag("LOOPY_INKLING2_PREFILL_FA_SPLIT", false),
+            fa_split_override: env_override("LOOPY_INKLING2_PREFILL_FA_SPLIT"),
             fa_gqa3: env_flag("LOOPY_INKLING2_PREFILL_FA_GQA3", true),
             fa_fuse_quant: env_flag("LOOPY_INKLING2_PREFILL_FA_FUSE_QUANT", true),
             use_graph: env_flag("LOOPY_INKLING2_PREFILL_GRAPH", true),
@@ -1347,7 +1347,7 @@ impl Inkling2FastPrefill {
             self.ctrl_batch.hash(&mut h);
             self.moe_persist.hash(&mut h);
             self.fuse_combine.hash(&mut h);
-            self.fa_split.hash(&mut h);
+            self.fa_split_override.unwrap_or(self.tier == Fp4Tier::Int).hash(&mut h);
             env_flag("LOOPY_INKLING2_PREFILL_FA", true).hash(&mut h);
             self.fa_gqa3.hash(&mut h);
             self.fa_fuse_quant.hash(&mut h);
@@ -1405,7 +1405,7 @@ impl Inkling2FastPrefill {
             ctrl_batch,
             moe_persist,
             fuse_combine,
-            fa_split,
+            fa_split_override,
             fa_gqa3,
             fa_fuse_quant,
             ..
@@ -1425,7 +1425,9 @@ impl Inkling2FastPrefill {
         let ctrl_batch = *ctrl_batch;
         let moe_persist = *moe_persist;
         let fuse_combine = *fuse_combine;
-        let fa_split = *fa_split;
+        // Match the activation precision of the selected tier, even if set_tier
+        // changes after construction. A single f16 plane can change MoE routing.
+        let fa_split = fa_split_override.unwrap_or(tier == Fp4Tier::Int);
         let fa_gqa3 = *fa_gqa3;
         let fa_fuse_quant = *fa_fuse_quant;
         let n = n_tokens as u32;
