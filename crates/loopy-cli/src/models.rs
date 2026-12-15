@@ -8,6 +8,7 @@ use anyhow::Context;
 use clap::Args;
 use loopy_gguf::GgufFile;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::sys::format_bytes;
 
@@ -315,10 +316,10 @@ pub struct PullArgs {
     /// Print the resolved download URL and destination path without downloading.
     #[arg(long)]
     pub dry_run: bool,
-    /// Expected 64-character hex SHA-256 digest to verify after downloading.
+    /// Expected 64-character hex SHA-256 digest for new and cached files.
     #[arg(long)]
     pub sha256: Option<String>,
-    /// Skip SHA-256 checksum verification after downloading.
+    /// Skip SHA-256 checksum verification for new and cached files.
     #[arg(long)]
     pub no_verify: bool,
 }
@@ -334,164 +335,11 @@ fn normalize_sha256_hex(raw: &str) -> anyhow::Result<String> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
-struct Sha256 {
-    state: [u32; 8],
-    total_len: u64,
-    buf: [u8; 64],
-    buf_len: usize,
-}
-
-impl Sha256 {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-
-    fn new() -> Self {
-        Self {
-            state: [
-                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-                0x5be0cd19,
-            ],
-            total_len: 0,
-            buf: [0u8; 64],
-            buf_len: 0,
-        }
-    }
-
-    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for (i, word) in w.iter_mut().take(16).enumerate() {
-            let off = i * 4;
-            *word = u32::from_be_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
-        for (i, &wi) in w.iter().enumerate() {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(Self::K[i])
-                .wrapping_add(wi);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        state[0] = state[0].wrapping_add(a);
-        state[1] = state[1].wrapping_add(b);
-        state[2] = state[2].wrapping_add(c);
-        state[3] = state[3].wrapping_add(d);
-        state[4] = state[4].wrapping_add(e);
-        state[5] = state[5].wrapping_add(f);
-        state[6] = state[6].wrapping_add(g);
-        state[7] = state[7].wrapping_add(h);
-    }
-
-    fn update(&mut self, mut data: &[u8]) {
-        self.total_len += data.len() as u64;
-        if self.buf_len > 0 {
-            let take = (64 - self.buf_len).min(data.len());
-            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
-            self.buf_len += take;
-            data = &data[take..];
-            if self.buf_len == 64 {
-                let block = self.buf;
-                Self::compress(&mut self.state, &block);
-                self.buf_len = 0;
-            }
-        }
-        while data.len() >= 64 {
-            let block: &[u8; 64] = data[..64].try_into().unwrap();
-            Self::compress(&mut self.state, block);
-            data = &data[64..];
-        }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
-    }
-
-    fn finalize_hex(mut self) -> String {
-        let bit_len = self.total_len.wrapping_mul(8);
-        self.update(&[0x80]);
-        if self.buf_len > 56 {
-            self.buf[self.buf_len..].fill(0);
-            let block = self.buf;
-            Self::compress(&mut self.state, &block);
-            self.buf_len = 0;
-        }
-        self.buf[self.buf_len..56].fill(0);
-        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
-        let block = self.buf;
-        Self::compress(&mut self.state, &block);
-
-        let mut out = String::with_capacity(64);
-        for word in self.state {
-            out.push_str(&format!("{word:08x}"));
-        }
-        out
-    }
-}
-
-fn sha256_file_rust(path: &Path) -> anyhow::Result<String> {
+fn compute_file_sha256(path: &Path) -> anyhow::Result<String> {
     let mut file = std::fs::File::open(path)?;
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 1024 * 1024];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hasher.finalize_hex())
-}
-
-/// Computes the lowercase hex SHA-256 digest of a file, preferring fast native utilities and
-/// falling back to the streaming Rust FIPS 180-4 implementation.
-fn compute_file_sha256(path: &Path) -> anyhow::Result<String> {
-    for (bin, args) in [("sha256sum", &[][..]), ("shasum", &["-a", "256"][..])] {
-        if let Ok(output) = Command::new(bin).args(args).arg(path).output() {
-            if output.status.success() {
-                if let Ok(text) = std::str::from_utf8(&output.stdout) {
-                    if let Some(tok) = text.split_whitespace().next() {
-                        if let Ok(hex) = normalize_sha256_hex(tok) {
-                            return Ok(hex);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    sha256_file_rust(path)
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 /// Returns the host of an `https://` URL in lowercase.
@@ -546,11 +394,42 @@ fn curl_auth_config(token: &str) -> anyhow::Result<String> {
     Ok(format!("header = \"Authorization: Bearer {token}\"\n"))
 }
 
-fn check_gguf_magic(path: &Path) -> anyhow::Result<bool> {
-    let mut file = std::fs::File::open(path)?;
-    let mut magic = [0u8; 4];
-    let n = file.read(&mut magic)?;
-    Ok(n == 4 && &magic == b"GGUF")
+/// Apply identical checks to a completed download and an existing destination.
+fn verify_model_file(
+    path: &Path,
+    resolved: &ResolvedDownload,
+    expected_sha256: Option<&str>,
+    no_verify: bool,
+) -> anyhow::Result<u64> {
+    let meta = std::fs::metadata(path)?;
+    anyhow::ensure!(meta.is_file() && meta.len() > 0, "Model file is empty or not a regular file");
+    if let Some(expected) = resolved.expected_bytes {
+        anyhow::ensure!(
+            meta.len() == expected,
+            "Model size mismatch for {}. Expected {expected} bytes, got {}",
+            resolved.filename,
+            meta.len()
+        );
+    }
+    if resolved.canonical_name.is_some() || resolved.filename.to_ascii_lowercase().ends_with(".gguf") {
+        let mut magic = [0u8; 4];
+        std::fs::File::open(path)?.read_exact(&mut magic).context("Missing GGUF magic bytes")?;
+        anyhow::ensure!(&magic == b"GGUF", "Missing GGUF magic bytes in {}", resolved.filename);
+    }
+    if let Some(expected) = expected_sha256 {
+        if no_verify {
+            eprintln!("Warning: skipping SHA-256 verification for {} (--no-verify)", resolved.filename);
+        } else {
+            eprintln!("Verifying SHA-256...");
+            let actual = compute_file_sha256(path)?;
+            anyhow::ensure!(
+                actual == expected,
+                "SHA-256 mismatch for {}: expected {expected}, got {actual}",
+                resolved.filename
+            );
+        }
+    }
+    Ok(meta.len())
 }
 
 pub fn execute_pull(args: PullArgs) -> anyhow::Result<()> {
@@ -561,6 +440,10 @@ pub fn execute_pull(args: PullArgs) -> anyhow::Result<()> {
         .map(normalize_sha256_hex)
         .transpose()?;
     let expected_sha256 = cli_sha256.or_else(|| resolved.expected_sha256.clone());
+    anyhow::ensure!(
+        Path::new(&resolved.filename).file_name() == Some(resolved.filename.as_ref()),
+        "Use --dir for the destination directory and --filename for a single file name."
+    );
     let dest_dir = args.dir.unwrap_or_else(default_models_dir);
     let dest_path = dest_dir.join(&resolved.filename);
     let part_path = dest_dir.join(format!("{}.part", resolved.filename));
@@ -579,19 +462,17 @@ pub fn execute_pull(args: PullArgs) -> anyhow::Result<()> {
     }
 
     if dest_path.exists() && !args.force {
-        let meta = std::fs::metadata(&dest_path)?;
-        let size_ok = resolved
-            .expected_bytes
-            .map(|exp| meta.len() >= exp)
-            .unwrap_or(meta.len() > 0);
-        if size_ok {
-            eprintln!(
-                "Model already present at {} ({}). Pass `--force` to re-download.",
-                dest_path.display(),
-                format_bytes(meta.len())
-            );
-            return Ok(());
-        }
+        let size = verify_model_file(&dest_path, &resolved, expected_sha256.as_deref(), args.no_verify)
+            .map_err(|err| anyhow::anyhow!(
+                "Cached model {} failed validation. {err:#}. Use --force to re-download.",
+                dest_path.display()
+            ))?;
+        eprintln!(
+            "Model already present at {} ({}). Pass --force to re-download.",
+            dest_path.display(),
+            format_bytes(size)
+        );
+        return Ok(());
     }
 
     std::fs::create_dir_all(&dest_dir)
@@ -648,60 +529,28 @@ pub fn execute_pull(args: PullArgs) -> anyhow::Result<()> {
         );
     }
 
-    let meta = std::fs::metadata(&part_path)
-        .with_context(|| format!("downloaded file missing at {}", part_path.display()))?;
-    if meta.len() == 0 {
-        let _ = std::fs::remove_file(&part_path);
-        anyhow::bail!("Downloaded file was empty ({})", resolved.url);
-    }
-    if resolved
-        .filename
-        .to_ascii_lowercase()
-        .ends_with(".gguf")
-        && !check_gguf_magic(&part_path)?
-    {
-        let _ = std::fs::remove_file(&part_path);
-        anyhow::bail!(
-            "Downloaded file is not a valid GGUF binary (missing GGUF magic bytes). If the Hugging Face repository requires authentication, export `HF_TOKEN` and retry."
-        );
-    }
-    if let Some(expected) = resolved.expected_bytes {
-        if meta.len() < expected {
-            anyhow::bail!(
-                "Incomplete download: got {} bytes, expected {expected} bytes. Re-run `loopy pull {}` to resume.",
-                meta.len(),
-                args.source
-            );
-        }
-    }
-    if let Some(expected_hex) = expected_sha256 {
-        if args.no_verify {
-            eprintln!(
-                "Warning: skipping SHA-256 verification for {} (`--no-verify`)",
-                resolved.filename
-            );
-        } else {
-            eprintln!("Verifying SHA-256...");
-            let actual_hex = compute_file_sha256(&part_path)?;
-            if actual_hex != expected_hex {
+    let size = match verify_model_file(&part_path, &resolved, expected_sha256.as_deref(), args.no_verify) {
+        Ok(size) => size,
+        Err(err) => {
+            // Keep short partial downloads resumable. An invalid complete file
+            // cannot be fixed by appending more data.
+            let incomplete = resolved.expected_bytes.is_some_and(|expected| {
+                std::fs::metadata(&part_path).is_ok_and(|meta| meta.len() > 0 && meta.len() < expected)
+            });
+            if !incomplete {
                 let _ = std::fs::remove_file(&part_path);
-                anyhow::bail!(
-                    "SHA-256 mismatch for {}: expected {expected_hex}, got {actual_hex}",
-                    resolved.filename
-                );
             }
+            return Err(err);
         }
-    }
-
-    if dest_path.exists() {
-        std::fs::remove_file(&dest_path)?;
-    }
+    };
+    // Publish only the validated download, keeping a previous good file in
+    // place if the download or replacement fails.
     std::fs::rename(&part_path, &dest_path)?;
 
     eprintln!(
         "Saved {} ({}) to {}",
         resolved.filename,
-        format_bytes(meta.len()),
+        format_bytes(size),
         dest_path.display()
     );
     Ok(())
@@ -1009,11 +858,46 @@ mod tests {
     }
 
     #[test]
+    fn pull_checks_cached_models_without_replacing_them_on_error() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("loopy_cache_test_{uniq}"));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("cached.gguf");
+        let good = b"GGUFmodel";
+        let digest = format!("{:X}", Sha256::digest(good));
+        let args = || PullArgs {
+            source: "https://example.invalid/cached.gguf".into(),
+            dir: Some(dir.clone()),
+            filename: None,
+            force: false,
+            dry_run: false,
+            sha256: Some(digest.clone()),
+            no_verify: false,
+        };
+        std::fs::write(&path, good).unwrap();
+        execute_pull(args()).unwrap();
+        std::fs::write(&path, b"GGUFother").unwrap();
+        let err = execute_pull(args()).unwrap_err().to_string();
+        assert!(err.contains("SHA-256 mismatch") && err.contains("--force"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"GGUFother");
+        execute_pull(PullArgs { no_verify: true, ..args() }).unwrap();
+        let mut spec = parse_pull_source(&args().source, None).unwrap();
+        spec.expected_bytes = Some(8);
+        assert!(verify_model_file(&path, &spec, None, true).is_err());
+        std::fs::write(&path, b"not GGUF").unwrap();
+        let err = execute_pull(PullArgs { no_verify: true, ..args() }).unwrap_err();
+        assert!(err.to_string().contains("GGUF magic"));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
     fn sha256_matches_nist_vectors_and_file_hasher() {
         let hash_bytes = |data: &[u8]| {
             let mut h = Sha256::new();
             h.update(data);
-            h.finalize_hex()
+            format!("{:x}", h.finalize())
         };
         assert_eq!(
             hash_bytes(b""),
@@ -1033,7 +917,7 @@ mod tests {
             h.update(chunk);
         }
         assert_eq!(
-            h.finalize_hex(),
+            format!("{:x}", h.finalize()),
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
 
@@ -1045,10 +929,6 @@ mod tests {
         std::fs::write(&path, b"abc").unwrap();
         assert_eq!(
             compute_file_sha256(&path).unwrap(),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
-        assert_eq!(
-            sha256_file_rust(&path).unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         let _ = std::fs::remove_file(&path);
