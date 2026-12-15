@@ -643,7 +643,7 @@ fn test_kernel_bf16_gemms_against_host() {
         let router = make_mat(&mut gpu, &mut rng, fmt, 128, d, false);
         for &n in &[1usize, 40, 300] {
             let x = rand_x(&mut rng, n, d, 1.0);
-            let a = make_act(&mut gpu, &x, n, d, u32::MAX);
+            let a = make_act(&mut gpu, &x, n, d, INK2PF_ACT_BF16_SPLIT);
             let out = gpu.zeros(n * 128 * 4);
             let args = Ink2PfBgemmArgs {
                 w: router.mat,
