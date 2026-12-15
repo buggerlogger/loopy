@@ -655,8 +655,7 @@ impl BatchInkling2Engine {
             }
         }
 
-        // Short prompt or fast-prefill fallback: step token by token so `b.lm_logits` holds the
-        // last token's uncapped logits upon completion.
+        // Short prompts and fast-prefill fallbacks use single-row decode steps.
         let mut last_tok = 0u32;
         let mut gpu_ms = 0.0f64;
         for &tok in tokens {
@@ -665,7 +664,12 @@ impl BatchInkling2Engine {
             gpu_ms += step.gpu_ms;
         }
         let logits = if sampling_mode == SamplingMode::Logits {
-            Some(self.read_lm_logits_row0()?)
+            // At a GEMM threshold of one fused decode writes only argmax
+            // partials. Recompute just the final projection for logits callers.
+            if self.fuses_lm_argmax(1) {
+                self.materialize_lm_chunk(0, 1)?;
+            }
+            Some(self.read_lm_logits(0)?)
         } else {
             None
         };
@@ -830,7 +834,7 @@ impl BatchInkling2Engine {
         self.slot_lens[slot] = tokens.len();
 
         let logits = if sampling_mode == SamplingMode::Logits {
-            Some(self.read_lm_logits_row0()?)
+            Some(self.read_lm_logits(0)?)
         } else {
             None
         };
@@ -983,14 +987,41 @@ impl BatchInkling2Engine {
         Ok(self.st_host.read_pod::<Ink2BatchState>()?)
     }
 
-    fn read_lm_logits_row0(&self) -> Result<Vec<f32>> {
+    fn fuses_lm_argmax(&self, n_active: usize) -> bool {
+        let w = self.weights.output;
+        n_active >= self.gemm_min
+            && w.fmt != INK2PF_FMT_F32
+            && pf::gemm_supported(w.fmt, w.n_cols, false)
+    }
+
+    fn materialize_lm_chunk(&self, start: usize, count: usize) -> Result<()> {
+        let cfg = self.weights.config();
+        let seg = [DenseSeg {
+            w: self.weights.output,
+            out: self.bufs.lm_logits,
+            ldo: cfg.vocab_size_unpadded as u32,
+        }];
+        self.run_dense_group(
+            self.bufs.h_norm + (start * cfg.hidden_size * size_of::<f32>()) as u64,
+            0,
+            cfg.hidden_size as u32,
+            &seg,
+            self.bufs.act_in[0],
+            self.bufs.fp4_in[0],
+            self.bufs.bf_in[0],
+            count,
+        )
+    }
+
+    fn read_lm_logits(&self, row: usize) -> Result<Vec<f32>> {
+        debug_assert!(row < LM_CHUNK);
         let cfg = self.weights.config();
         let vocab = cfg.vocab_size_unpadded;
         let mut out = vec![0.0f32; vocab];
         loopy_cuda::ffi::check_cuda(unsafe {
             loopy_cuda::ffi::loopy_cuda_memcpy_d2h(
                 out.as_mut_ptr() as *mut std::ffi::c_void,
-                self.bufs.lm_logits,
+                self.bufs.lm_logits + (row * vocab * size_of::<f32>()) as u64,
                 (vocab * 4) as u64,
                 self.stream.raw(),
             )
@@ -1118,29 +1149,17 @@ impl BatchInkling2Engine {
         &mut self,
         active: &[(usize, u32)],
     ) -> Result<(BatchStepOutput, Vec<f32>)> {
+        let row = active.iter().position(|&(slot, _)| slot == 0).ok_or_else(|| {
+            EngineError::InvalidArgument("slot 0 must be active to request its logits".into())
+        })?;
         let step = self.step_batch(active)?;
-        let cfg = self.weights.config();
-        let d = cfg.hidden_size as u32;
-        let vocab = cfg.vocab_size_unpadded as u32;
-        let cnt = active.len().min(LM_CHUNK);
-        if cnt > 0 {
-            let seg = [DenseSeg {
-                w: self.weights.output,
-                out: self.bufs.lm_logits,
-                ldo: vocab,
-            }];
-            self.run_dense_group(
-                self.bufs.h_norm,
-                0,
-                d,
-                &seg,
-                self.bufs.act_in[0],
-                self.bufs.fp4_in[0],
-                self.bufs.bf_in[0],
-                cnt,
-            )?;
+        let start = row / LM_CHUNK * LM_CHUNK;
+        let count = (active.len() - start).min(LM_CHUNK);
+        // Unfused decode leaves the final chunk available in lm_logits.
+        if self.fuses_lm_argmax(active.len()) || start + count != active.len() {
+            self.materialize_lm_chunk(start, count)?;
         }
-        let logits = self.read_lm_logits_row0()?;
+        let logits = self.read_lm_logits(row - start)?;
         Ok((step, logits))
     }
 
@@ -1661,10 +1680,7 @@ impl BatchInkling2Engine {
         // 10. LM head + greedy argmax: single-pass fused argmax GEMM when eligible, else LM_CHUNK.
         let vocab = cfg.vocab_size_unpadded as u32;
         let out_w = self.weights.output;
-        if n_active >= self.gemm_min
-            && out_w.fmt != INK2PF_FMT_F32
-            && pf::gemm_supported(out_w.fmt, d, false)
-        {
+        if self.fuses_lm_argmax(n_active) {
             let lm_bf = out_w.fmt == INK2PF_FMT_BF16;
             let lm_fp4 = !lm_bf
                 && self.dense_fp4
@@ -1744,13 +1760,7 @@ impl BatchInkling2Engine {
         } else {
             for b0 in (0..n_active).step_by(LM_CHUNK) {
                 let cnt = (n_active - b0).min(LM_CHUNK);
-                let x_chunk = b.h_norm + (b0 as u64) * (d as u64) * 4;
-                let lm_seg = [DenseSeg {
-                    w: out_w,
-                    out: b.lm_logits,
-                    ldo: vocab,
-                }];
-                self.run_dense_group(x_chunk, 0, d, &lm_seg, b.act_in[0], b.fp4_in[0], b.bf_in[0], cnt)?;
+                self.materialize_lm_chunk(b0, cnt)?;
                 kb::argmax(
                     &self.stream,
                     &Ink2BatchArgmaxArgs {
