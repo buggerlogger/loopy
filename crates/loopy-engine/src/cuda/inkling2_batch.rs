@@ -31,7 +31,7 @@ use loopy_cuda::inkling2_batch::{
     Ink2BatchPostArgs, Ink2BatchState, INK2B_MAX_BATCH, INK2B_MAX_SPLITS,
 };
 use loopy_cuda::inkling2_prefill::{
-    self as pf, Ink2PfAct, Ink2PfBgemmArgs, Ink2PfMixArgs, Ink2PfMixCol, Ink2PfMmArgs, Ink2PfPlan,
+    self as pf, Ink2PfAct, Ink2PfBgemmArgs, Ink2PfMixArgs, Ink2PfMixCol, Ink2PfMmArgs,
     Ink2PfPrepArgs, Ink2PfPrepMultiArgs, Ink2PfRouteArgs, Ink2PfSeg, INK2PF_ACT_BF16, INK2PF_ACT_BF16_SPLIT,
     INK2PF_ACT_FP4, INK2PF_ACT_FP4X2, INK2PF_ACT_INT16, INK2PF_ACT_INT8, INK2PF_BEPI_STORE,
     INK2PF_BM, INK2PF_EPI_ARGMAX, INK2PF_EPI_SITU, INK2PF_EPI_STORE, INK2PF_FMT_BF16,
@@ -2342,17 +2342,7 @@ fn alloc_batch_bufs(
     let weight = f(max_batch, topk, "ink2b.weight")?;
     let pair_tok = alloc(pairs * 4, "ink2b.pair_tok", false)?.dev_ptr();
     let slot_pos = alloc(pairs * 4, "ink2b.slot_pos", false)?.dev_ptr();
-    let max_plan_slots = [0u32, 16, 32]
-        .into_iter()
-        .map(|bn| pf::plan_slots_ex(pairs as u32, cfg.n_experts as u32, bn).0)
-        .max()
-        .unwrap_or(0);
-    let plan_buf = alloc(
-        std::mem::size_of::<Ink2PfPlan>() + 3 * max_plan_slots as usize * 4,
-        "ink2b.plan",
-        false,
-    )?
-    .dev_ptr();
+    let plan_buf = alloc(host::moe_plan_bytes(pairs, cfg.n_experts), "ink2b.plan", false)?.dev_ptr();
     let y = f(pairs, d, "ink2b.y")?;
     let lm_n_part = cfg.vocab_size_unpadded.div_ceil(INK2PF_BM) as u32;
     let lm_logits = f(LM_CHUNK, cfg.vocab_size_unpadded, "ink2b.lm_logits")?;

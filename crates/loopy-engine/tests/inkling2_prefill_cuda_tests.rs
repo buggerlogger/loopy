@@ -831,6 +831,18 @@ fn situ_f64(g: f64, u: f64, beta: f64, lb: f64) -> f64 {
 /// the down activation encoding, then down. Q8_0 experts with INT16, NVFP4 experts with each
 /// tier. `LOOPY_INKLING2_FP4_SF_SWAP` mirrors the engine switch.
 #[test]
+fn plan_size_matches_native_layout() {
+    for tokens in 1..=8192 {
+        let pairs = tokens * 8;
+        let bytes = host::moe_plan_bytes(pairs, 128);
+        for bn in [0, 16, 32, 64, 128] {
+            let slots = pf::plan_slots_ex(pairs as u32, 128, bn).0 as usize;
+            assert!(size_of::<Ink2PfPlan>() + 12 * slots <= bytes, "tokens={tokens}, bn={bn}");
+        }
+    }
+}
+
+#[test]
 fn test_kernel_moe_gemms_against_host() {
     let mut gpu = Gpu::new();
     let mut rng = Lcg(31);
@@ -1652,14 +1664,19 @@ fn test_kernel_track1_persistent_ctrl_batch_combine_conv_and_fa_v2() {
         assert!(err < 1e-2, "ctrl_batch[{c}] rel err {err}");
     }
 
-    // 2. Persistent uniform-BN MoE (`bn_uniform = 32` and `64`) + fused combine_conv.
+    // 2. Every persistent uniform-BN MoE width + fused combine_conv.
     let n_exp = 8usize;
     let topk = 2usize;
     let ff = 128usize;
     let n_pairs = n * topk;
     let conv_k = 4usize;
     let hist_rows = 4usize;
-    for bn in [32u32, 64u32] {
+    for (bn, width_flag) in [
+        (16, pf::INK2PF_MM_BN16),
+        (32, 0),
+        (64, INK2PF_MM_BN64),
+        (128, INK2PF_MM_BN128),
+    ] {
         let logits = gpu.up(&rand_x(&mut rng, n, n_exp, 1.0));
         let sel = gpu.zeros(n_pairs * 4);
         let weight = gpu.zeros(n_pairs * 4);
@@ -1692,7 +1709,7 @@ fn test_kernel_track1_persistent_ctrl_batch_combine_conv_and_fa_v2() {
             kind: INK2PF_ACT_INT8,
             ..Ink2PfAct::default()
         };
-        let pflag = INK2PF_MM_PERSIST | if bn == 64 { INK2PF_MM_BN64 } else { 0 };
+        let pflag = INK2PF_MM_PERSIST | width_flag;
         let mut gu_args = Ink2PfMmArgs {
             act: ha.act,
             act_out: mid,

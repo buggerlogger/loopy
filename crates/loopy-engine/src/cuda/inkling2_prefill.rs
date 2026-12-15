@@ -53,7 +53,7 @@ use loopy_cuda::inkling2_attn::{
 use loopy_cuda::inkling2_prefill::{
     self as pf, Ink2PfAct, Ink2PfAttnArgs, Ink2PfBgemmArgs, Ink2PfCombineArgs, Ink2PfCombineConvArgs,
     Ink2PfConvArgs, Ink2PfCtrlBatchArgs, Ink2PfEmbedArgs, Ink2PfHistArgs, Ink2PfMixArgs,
-    Ink2PfMixCol, Ink2PfMmArgs, Ink2PfPlan, Ink2PfPrepArgs, Ink2PfRouteArgs, Ink2PfSeg,
+    Ink2PfMixCol, Ink2PfMmArgs, Ink2PfPrepArgs, Ink2PfRouteArgs, Ink2PfSeg,
     INK2PF_ACT_BF16, INK2PF_ACT_BF16_SPLIT, INK2PF_ACT_FP4, INK2PF_ACT_FP4X2, INK2PF_ACT_INT16,
     INK2PF_ACT_INT8, INK2PF_BEPI_CTRL, INK2PF_BEPI_SPLIT, INK2PF_BEPI_STORE, INK2PF_EPI_SITU,
     INK2PF_EPI_STORE, INK2PF_FMT_BF16,
@@ -651,10 +651,7 @@ fn alloc_bufs(
     let sel = alloc(pairs * 4, "ink2pf.sel", false)?.dev_ptr();
     let pair_tok = alloc(pairs * 4, "ink2pf.pair_tok", false)?.dev_ptr();
     let slot_pos = alloc(pairs * 4, "ink2pf.slot_pos", false)?.dev_ptr();
-    let slots_legacy = pf::plan_slots(pairs as u32, cfg.n_experts as u32).0;
-    let slots_persist = pf::plan_slots_ex(pairs as u32, cfg.n_experts as u32, 32).0;
-    let slots = slots_legacy.max(slots_persist);
-    let plan = alloc(std::mem::size_of::<Ink2PfPlan>() + 3 * slots as usize * 4, "ink2pf.plan", false)?.dev_ptr();
+    let plan = alloc(host::moe_plan_bytes(pairs, cfg.n_experts), "ink2pf.plan", false)?.dev_ptr();
 
     let mut int16 = |rows: usize, k: usize, label: &str| -> Result<Ink2PfAct> {
         Ok(Ink2PfAct {
