@@ -828,9 +828,6 @@ fn situ_f64(g: f64, u: f64, beta: f64, lb: f64) -> f64 {
     a * u
 }
 
-/// MoE GEMMs over every tile class: gate/up with the STORE epilogue, then gate/up with SiTU and
-/// the down activation encoding, then down. Q8_0 experts with INT16, NVFP4 experts with each
-/// tier. `LOOPY_INKLING2_FP4_SF_SWAP` mirrors the engine switch.
 #[test]
 fn plan_size_matches_native_layout() {
     for tokens in 1..=8192 {
@@ -843,6 +840,70 @@ fn plan_size_matches_native_layout() {
     }
 }
 
+#[test]
+fn test_route_bn16_fills_the_last_slot_of_a_mini_prefill_plan() {
+    // Mini's 2048 tokens pick eight of 128 experts. Give every expert one
+    // partial tile to attain the capacity bound, including the final slot.
+    let mut gpu = Gpu::new();
+    let (tokens, experts, topk) = (2048usize, 128usize, 8usize);
+    let pairs = tokens * topk;
+    let counts: Vec<usize> = (0..experts)
+        .map(|e| if e < 120 { 129 } else { 113 })
+        .collect();
+    let mut logits = vec![0.0f32; tokens * experts];
+    let mut pair = 0;
+    for (expert, &count) in counts.iter().enumerate() {
+        for _ in 0..count {
+            logits[(pair % tokens) * experts + expert] = 4.0;
+            pair += 1;
+        }
+    }
+    assert_eq!(pair, pairs);
+    let slots = pf::plan_slots_ex(pairs as u32, experts as u32, 16).0 as usize;
+    let words = host::moe_plan_bytes(pairs, experts) / size_of::<u32>();
+    let header = size_of::<Ink2PfPlan>() / size_of::<u32>();
+    assert_eq!(slots, 1144);
+    assert_eq!(words, header + 3 * slots);
+    let guard = 0x5a5a_a5a5u32;
+    let args = Ink2PfRouteArgs {
+        logits: gpu.up(&logits),
+        sel: gpu.zeros(pairs * 4),
+        weight: gpu.zeros(pairs * 4),
+        plan: gpu.up(&vec![guard; words + 16]),
+        pair_tok: gpu.zeros(pairs * 4),
+        slot_pos: gpu.zeros(pairs * 4),
+        n_tok: tokens as u32,
+        n_exp: experts as u32,
+        topk: topk as u32,
+        max_tiles: slots as u32,
+        w_scale: 1.0,
+        bn_uniform: 16,
+        ..Default::default()
+    };
+    pf::route(&gpu.stream, &args).unwrap();
+    let plan = gpu.get_u32(args.plan, words + 16);
+    assert_eq!(plan[0] as usize, slots);
+    assert_eq!(&plan[words..], &[guard; 16]);
+    let mut tile = 0;
+    let mut start = 0;
+    for (expert, &count) in counts.iter().enumerate() {
+        for offset in (0..count).step_by(16) {
+            assert_eq!(plan[header + tile] as usize, expert);
+            assert_eq!(plan[header + slots + tile] as usize, start + offset);
+            assert_eq!(
+                plan[header + 2 * slots + tile] as usize,
+                (count - offset).min(16)
+            );
+            tile += 1;
+        }
+        start += count;
+    }
+    assert_eq!(tile, slots);
+}
+
+/// MoE GEMMs over every tile class: gate/up with the STORE epilogue, then gate/up with SiTU and
+/// the down activation encoding, then down. Q8_0 experts with INT16, NVFP4 experts with each
+/// tier. `LOOPY_INKLING2_FP4_SF_SWAP` mirrors the engine switch.
 #[test]
 fn test_kernel_moe_gemms_against_host() {
     let mut gpu = Gpu::new();
