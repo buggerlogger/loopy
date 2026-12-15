@@ -90,6 +90,6 @@ pub use cuda::{
 pub use error::{EngineError, Result};
 pub use profiler::{EngineProfile, StageProfile};
 pub use speculative::{
-    generate_with_callback, GenerateConfig, GenerationOutput, SpecMode, SpecStats,
+    generate_with_callback, generate_with_control, GenerateConfig, GenerationOutput, SpecMode, SpecStats,
     SpeculativeSession, StepTokens, StopReason,
 };
