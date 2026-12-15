@@ -159,7 +159,7 @@ impl Gpu {
         p
     }
 
-    fn up<T: Copy>(&mut self, data: &[T]) -> u64 {
+    fn up<T: zerocopy::IntoBytes + zerocopy::Immutable>(&mut self, data: &[T]) -> u64 {
         let p = self.zeros(std::mem::size_of_val(data));
         let b = self.bufs.last().unwrap();
         b.upload_pod_async(&self.stream, data).expect("upload");

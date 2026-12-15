@@ -224,6 +224,11 @@ impl CudaDevice {
         if data.is_empty() {
             return Ok(());
         }
+        if data.len() > dst.len() {
+            return Err(CudaError::OutOfBounds(format!(
+                "staging upload of {} bytes exceeds buffer {}", data.len(), dst.len()
+            )));
+        }
         if data.len() <= 64 * 1024 * 1024 {
             let mut guard = self.inner.staging.lock().unwrap();
             let need_realloc = guard.as_ref().is_none_or(|b| b.len() < data.len());

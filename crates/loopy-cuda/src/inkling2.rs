@@ -39,6 +39,7 @@ pub const INK2_POST_TOPK: u32 = 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+#[derive(zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct Ink2Step {
     pub pos0: u32,
     pub n_tok: u32,
@@ -49,6 +50,7 @@ pub struct Ink2Step {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+#[derive(zerocopy::FromBytes, zerocopy::IntoBytes, zerocopy::Immutable)]
 pub struct Ink2Mat {
     pub qs: u64,
     pub scales: u64,

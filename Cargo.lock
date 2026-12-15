@@ -467,6 +467,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "zerocopy",
 ]
 
 [[package]]
@@ -482,6 +483,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "zerocopy",
 ]
 
 [[package]]
@@ -510,6 +512,7 @@ dependencies = [
  "objc2-foundation",
  "objc2-metal",
  "thiserror",
+ "zerocopy",
 ]
 
 [[package]]
