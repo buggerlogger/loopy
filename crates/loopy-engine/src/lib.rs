@@ -1,3 +1,4 @@
+mod batch_sampling;
 pub mod error;
 pub mod profiler;
 pub mod qwen4_spec_policy;

@@ -8,8 +8,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 #[cfg(not(target_os = "macos"))]
-use loopy_core::{greedy_argmax, Sampler, DEFAULT_SHORTLIST_SIZE};
-use loopy_core::SamplingParams;
+use loopy_core::{greedy_argmax, DEFAULT_SHORTLIST_SIZE};
+use loopy_core::{Sampler, SamplingParams};
 use loopy_engine::{
     generate_with_control, BatchGemma4Engine, SamplingMode, SpecMode, StopReason,
 };
@@ -430,6 +430,7 @@ fn run_gemma_single_job(
 // ---------------------------------------------------------------------------
 
 struct ActiveGemmaSlot<'a> {
+    sampler: Sampler,
     tx: UnboundedSender<StreamEvent>,
     prompt_tokens: usize,
     max_tokens: usize,
@@ -495,34 +496,46 @@ pub fn spawn_gemma_batch_worker(
                 let can_reuse =
                     lcp > 0 && lcp <= cur_len && cur_len.saturating_sub(lcp) <= (swa_window / 2).max(16);
 
-                let prefill_res = if can_reuse {
-                    engine.prefill_slot_at(
-                        slot_idx,
-                        &job.prompt_tokens[lcp..],
-                        lcp,
-                        512,
-                        SamplingMode::Greedy,
-                    )
+                let mode = if job.sampling.is_greedy() {
+                    SamplingMode::Greedy
+                } else {
+                    SamplingMode::Logits
+                };
+                let start = if can_reuse {
+                    lcp
                 } else {
                     if let Err(err) = engine.reset_slot(slot_idx) {
                         metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                         let _ = job.tx.send(StreamEvent::Error(err.to_string()));
                         continue;
                     }
-                    engine.prefill_slot_at(
-                        slot_idx,
-                        &job.prompt_tokens,
-                        0,
-                        512,
-                        SamplingMode::Greedy,
-                    )
+                    0
                 };
+                let prefill_res = engine.prefill_slot_at(
+                    slot_idx,
+                    &job.prompt_tokens[start..],
+                    start,
+                    512,
+                    mode,
+                );
 
                 match prefill_res {
                     Ok(out) => {
-                        slot_histories[slot_idx] = job.prompt_tokens.clone();
+                        let mut sampler = Sampler::new(job.sampling);
+                        let first_tok = match mode {
+                            SamplingMode::Greedy => out.next_token_id,
+                            SamplingMode::Logits => {
+                                let Some(logits) = out.logits.as_deref() else {
+                                    slot_histories[slot_idx].clear();
+                                    metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                                    let _ = job.tx.send(StreamEvent::Error("missing Gemma prefill logits".into()));
+                                    continue;
+                                };
+                                sampler.sample(logits)
+                            }
+                        };
+                        slot_histories[slot_idx].clone_from(&job.prompt_tokens);
                         let ttft_ms = t_req.elapsed().as_secs_f64() * 1000.0;
-                        let first_tok = out.next_token_id;
                         let mut decoder = make_decoder(&tokenizer, job.preserve_special_tags);
                         let mut stop_buf = StopBuffer::new(job.stop_sequences);
 
@@ -590,6 +603,7 @@ pub fn spawn_gemma_batch_worker(
                         }
 
                         slots[slot_idx] = Some(ActiveGemmaSlot {
+                            sampler,
                             tx: job.tx,
                             prompt_tokens: job.prompt_tokens.len(),
                             max_tokens: job.max_tokens,
@@ -603,6 +617,8 @@ pub fn spawn_gemma_batch_worker(
                         });
                     }
                     Err(err) => {
+                        // A failed prefill may already have overwritten the slot's KV.
+                        slot_histories[slot_idx].clear();
                         metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                         let _ = job.tx.send(StreamEvent::Error(err.to_string()));
                     }
@@ -610,12 +626,14 @@ pub fn spawn_gemma_batch_worker(
             }
 
             let mut active_pairs = Vec::with_capacity(max_batch);
+            let mut all_greedy = true;
             for (slot_idx, slot_opt) in slots.iter_mut().enumerate() {
                 if let Some(s) = slot_opt {
                     if s.tx.is_closed() {
                         *slot_opt = None;
                         continue;
                     }
+                    all_greedy &= s.sampler.params().is_greedy();
                     active_pairs.push((slot_idx, s.next_tok));
                 }
             }
@@ -624,7 +642,16 @@ pub fn spawn_gemma_batch_worker(
                 continue;
             }
 
-            match engine.step_batch(&active_pairs) {
+            let step = if all_greedy {
+                engine.step_batch(&active_pairs)
+            } else {
+                engine.step_batch_with_sampler(&active_pairs, |slot_idx, logits| {
+                    let s = slots[slot_idx].as_mut().expect("active Gemma slot");
+                    let generated = &slot_histories[slot_idx][s.prompt_tokens..];
+                    s.sampler.sample_with_history(logits, generated)
+                })
+            };
+            match step {
                 Ok(step) => {
                     for (slot_idx, tok) in step.slot_tokens {
                         let Some(mut s) = slots[slot_idx].take() else {
@@ -732,8 +759,9 @@ pub fn spawn_gemma_batch_worker(
                     }
                 }
                 Err(err) => {
-                    for slot_opt in &mut slots {
+                    for (slot_idx, slot_opt) in slots.iter_mut().enumerate() {
                         if let Some(s) = slot_opt.take() {
+                            slot_histories[slot_idx].clear();
                             metrics.total_errors.fetch_add(1, Ordering::Relaxed);
                             let _ = s.tx.send(StreamEvent::Error(err.to_string()));
                         }
