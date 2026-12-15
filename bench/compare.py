@@ -10,6 +10,7 @@ import shlex
 import statistics
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -191,6 +192,20 @@ def check_token_parity(got_ids: list[int], ref_ids: list[int]) -> dict[str, Any]
         res["got_token"] = got_ids[mismatch]
         res["ref_token"] = ref_ids[mismatch]
     return res
+
+
+def saved_greedy_tokens(row: dict[str, Any], max_tokens: int) -> list[int]:
+    ids = row.get(f"greedy_{max_tokens}_token_ids")
+    if not ids and max_tokens <= 128:
+        ids = row.get("greedy_128_token_ids")
+    return list(ids or [])[:max_tokens]
+
+
+def prompt_ids_match(entries: list[dict[str, Any]], expected: list[int] | None) -> bool | None:
+    """Some older references only recorded generated tokens."""
+    if not expected:
+        return None
+    return bool(entries) and all(entry.get("prompt_token_ids") == expected for entry in entries)
 
 
 def score_prompt_rounds(
@@ -477,6 +492,8 @@ def run_single_stream_suite(
 ) -> dict[str, Any]:
     has_assistant = assistant_path is not None and assistant_path.exists()
     prompt_ids = [p["id"] for p in prompts]
+    if len(set(prompt_ids)) != len(prompt_ids):
+        raise ValueError("Prompt IDs must be unique within a benchmark suite")
     syn_samples: dict[str, dict[str, list[dict[str, float]]]] = {}
     prompt_samples: dict[str, dict[str, list[dict[str, Any]]]] = {pid: {} for pid in prompt_ids}
     raw_rounds: list[dict[str, Any]] = []
@@ -641,7 +658,11 @@ def run_single_stream_suite(
                     )
                     top_rss = int(o_res.get("peak_rss_bytes", 0))
                     rows = o_res.get("prompts") or []
+                    counts = Counter(row["id"] for row in rows)
                     for row in rows:
+                        # A duplicate in this round cannot cover a missing result in another.
+                        if counts[row["id"]] != 1:
+                            continue
                         if not row.get("peak_rss_bytes") and top_rss:
                             row["peak_rss_bytes"] = top_rss
                         record_prompt_run(label, row)
@@ -667,31 +688,19 @@ def run_single_stream_suite(
             for spec in loopy_specs:
                 prompt_samples[pid].setdefault(f"loopy:{spec}", [])
         prompt_summary[pid] = {}
-        ref_key = f"greedy_{max_tokens}_token_ids"
-        ref_ids: list[int] = list(baseline_refs.get(pid, {}).get(ref_key, []))
+        ref_row = baseline_refs.get(pid, {})
+        ref_ids = saved_greedy_tokens(ref_row, max_tokens)
         if not ref_ids:
-            live_none = prompt_samples.get(pid, {}).get("llama:none", [])
-            if live_none:
-                ref_ids = live_none[0]["token_ids"]
-            elif max_tokens <= 128 and "greedy_128_token_ids" in baseline_refs.get(pid, {}):
-                ref_ids = baseline_refs[pid]["greedy_128_token_ids"][:max_tokens]
-            else:
-                loopy_off = prompt_samples.get(pid, {}).get("loopy:off", [])
-                if loopy_off:
-                    ref_ids = loopy_off[0]["token_ids"]
-
-        ref_prompt_ids: list[int] = list(baseline_refs.get(pid, {}).get("prompt_token_ids", []))
+            live = prompt_samples[pid].get("llama:none") or prompt_samples[pid].get("loopy:off")
+            ref_row = live[0] if live else {}
+            ref_ids = ref_row.get("token_ids") or []
 
         for label, entries in prompt_samples.get(pid, {}).items():
             expected_rounds = rounds if label.startswith("loopy:") else len(entries)
             parity = score_prompt_rounds(entries, ref_ids, max_tokens, expected_rounds)
-            if label.startswith("loopy:") and not parity["exact_match"]:
+            prompt_tok_match = prompt_ids_match(entries, ref_row.get("prompt_token_ids"))
+            if label.startswith("loopy:") and (not parity["exact_match"] or prompt_tok_match is False):
                 all_parity_ok = False
-            prompt_tok_match = None
-            if ref_prompt_ids and entries and all(e["prompt_token_ids"] for e in entries):
-                prompt_tok_match = all(e["prompt_token_ids"] == ref_prompt_ids for e in entries)
-                if label.startswith("loopy:") and not prompt_tok_match:
-                    all_parity_ok = False
 
             prompt_summary[pid][label] = {
                 "prompt_tokens": entries[0]["prompt_tokens"] if entries else 0,
@@ -800,10 +809,9 @@ def run_batch_suite(
 
     summary_modes: dict[str, Any] = {}
     all_batch_parity_ok = False
-    ref_key = f"greedy_{max_tokens}_token_ids"
     refs = dict(fallback_refs or {})
     for pid, row in baseline_refs.items():
-        ids = row.get(ref_key) or (row.get("greedy_128_token_ids") if max_tokens <= 128 else None)
+        ids = saved_greedy_tokens(row, max_tokens)
         if ids:
             refs[pid] = ids
     # In a batch-only interleaved run, llama can still provide an independent
@@ -907,6 +915,8 @@ def append_prompts_md(lines: list[str], title: str, prompt_table: dict[str, Any]
             ar = stats.get("spec_accept_rate", {}).get("median", 0.0) * 100.0
             rss = stats.get("peak_rss_bytes", {}).get("median", 0.0) / 1e9
             par = format_parity_label(stats.get("parity", {}))
+            if stats.get("prompt_tokens_exact_match") is False:
+                par = "FAIL prompt tokens"
             rpar = format_reference_label(stats.get("ref_parity", {}))
             lines.append(
                 f"| `{pid}` | `{engine_label}` | {pt} | {ttft:.1f} | {pp:.1f} | {tg:.2f} | {mal:.2f} | {ar:.1f}% | {rss:.2f} | {par} | {rpar} |"
@@ -914,23 +924,32 @@ def append_prompts_md(lines: list[str], title: str, prompt_table: dict[str, Any]
     lines.append("")
 
 
-def single_stream_refs(summary: dict[str, Any], label: str) -> dict[str, list[int]]:
+def single_stream_rows(summary: dict[str, Any], label: str) -> dict[str, dict[str, Any]]:
     """First available single-stream reference for each prompt in a saved run."""
     refs = {}
     for rnd in summary.get("raw_rounds") or []:
         for row in (rnd.get("prompts") or {}).get(label) or []:
             if row.get("id") and row.get("token_ids"):
-                refs.setdefault(row["id"], [int(t) for t in row["token_ids"]])
+                refs.setdefault(row["id"], row)
     return refs
 
 
+def single_stream_refs(summary: dict[str, Any], label: str) -> dict[str, list[int]]:
+    return {
+        pid: [int(t) for t in row["token_ids"]]
+        for pid, row in single_stream_rows(summary, label).items()
+    }
+
+
 def rescore_prompt_parity(
-    summary: dict[str, Any], reference_label: str, baseline: dict[str, list[int]] | None = None
+    summary: dict[str, Any], reference_label: str, baseline: dict[str, dict[str, Any]] | None = None
 ) -> None:
-    refs = single_stream_refs(summary, reference_label) if baseline is None else baseline
+    refs = single_stream_rows(summary, reference_label) if baseline is None else baseline
     budget = int(summary.get("max_tokens", 128))
     rounds = [r for r in summary.get("raw_rounds") or [] if r.get("order") != "stored_llama"]
     for pid, modes in (summary.get("prompts") or {}).items():
+        ref_row = refs.get(pid, {})
+        tokens = ref_row.get("token_ids", []) if baseline is None else saved_greedy_tokens(ref_row, budget)
         for label, stats in modes.items():
             if not label.startswith("loopy:"):
                 continue
@@ -942,9 +961,8 @@ def rescore_prompt_parity(
                 ]
                 if len(matches) == 1:
                     rows.append(matches[0])
-            stats["parity"] = score_prompt_rounds(
-                rows, refs.get(pid, []), budget, int(summary.get("rounds", len(rounds)))
-            )
+            stats["parity"] = score_prompt_rounds(rows, tokens, budget, int(summary.get("rounds", len(rounds))))
+            stats["prompt_tokens_exact_match"] = prompt_ids_match(rows, ref_row.get("prompt_token_ids"))
     summary["parity_reference"] = f"live {reference_label}" if baseline is None else reference_label
     refresh_parity_summary(summary)
 
@@ -1131,20 +1149,16 @@ def rescore(args: argparse.Namespace) -> int:
         ref_path = INKLING2_PRECISION_REFERENCE
     ref = load_precision_reference(ref_path, Path(summary.get("model", "")))
     if ref is None:
-        print("no usable precision reference; nothing to rescore", file=sys.stderr)
-        return 1
-    attach_precision_reference(summary, ref, args.near_tie)
+        print("No compatible precision reference. Rescoring greedy tokens only.", file=sys.stderr)
+    else:
+        attach_precision_reference(summary, ref, args.near_tie)
     reference = summary.get("parity_reference") or "live llama:none"
     if args.baseline_json is not None:
         data = json.loads(args.baseline_json.read_text(encoding="utf-8"))
         budget = int(summary["max_tokens"])
-        refs = {
-            pid: row.get(f"greedy_{budget}_token_ids") or (
-                row.get("greedy_128_token_ids", []) if budget <= 128 else []
-            )
-            for pid, row in (data.get("reference_prompts") or {}).items()
-        }
-        rescore_prompt_parity(summary, str(args.baseline_json), refs)
+        baseline = data.get("reference_prompts") or {}
+        refs = {pid: saved_greedy_tokens(row, budget) for pid, row in baseline.items()}
+        rescore_prompt_parity(summary, str(args.baseline_json), baseline)
     else:
         label = "loopy:off" if reference == "live loopy:off" else "llama:none"
         refs = single_stream_refs(summary, label)
@@ -1291,6 +1305,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.rounds < 1 or args.max_tokens < 1:
         parser.error("--rounds and --max-tokens must be positive for token parity")
+    if args.baseline_json is not None and not args.baseline_json.is_file():
+        parser.error(f"--baseline-json file does not exist: {args.baseline_json}")
 
     if args.rescore is not None:
         return rescore(args)
@@ -1383,6 +1399,13 @@ def main() -> int:
         with open(baseline_json_path, "r", encoding="utf-8") as f:
             bdata = json.load(f)
         baseline_refs = bdata.get("reference_prompts", {})
+        if args.baseline_json is not None and (not args.skip_prompts or batch_sizes):
+            missing = [
+                p["id"] for p in prompts
+                if not saved_greedy_tokens(baseline_refs.get(p["id"], {}), args.max_tokens)
+            ]
+            if missing:
+                parser.error(f"--baseline-json lacks {args.max_tokens}-token references for: {', '.join(missing)}")
         if baseline_refs:
             parity_reference = str(baseline_json_path)
 

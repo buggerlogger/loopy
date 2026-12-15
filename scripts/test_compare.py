@@ -81,6 +81,63 @@ class TokenParityTest(unittest.TestCase):
         self.assertTrue(ok["all_loopy_greedy_parity_pass"])
         self.assertFalse(compare.score_prompt_rounds([{"token_ids": [1, 2]}], self.reference, 2, 2)["exact_match"])
 
+    def test_live_prompt_ids_must_match_even_when_answers_agree(self):
+        def fake_bench(**options):
+            ids = [5, 6] if options["spec_mode"] == "off" else [5, 7]
+            return {"prompts": [{"id": "p", "token_ids": self.reference, "prompt_token_ids": ids}]}
+
+        with patch.object(compare, "run_loopy_bench", side_effect=fake_bench):
+            result = compare.run_single_stream_suite(
+                **self.base, suite_name="test", assistant_path=None, loopy_specs=["off", "mtp"],
+                llama_modes=[], draft_len=2, draft_conf=None, draft_shortlist=None,
+                skip_synthetic=True, skip_prompts=False, baseline_refs={},
+            )
+        stats = result["prompts"]["p"]["loopy:mtp"]
+        self.assertTrue(stats["parity"]["exact_match"])
+        self.assertFalse(stats["prompt_tokens_exact_match"])
+        self.assertFalse(result["all_loopy_greedy_parity_pass"])
+        lines = []
+        compare.append_prompts_md(lines, "Test", result["prompts"])
+        self.assertIn("FAIL prompt tokens", "\n".join(lines))
+        stats["prompt_tokens_exact_match"] = True
+        compare.rescore_prompt_parity(result, "loopy:off")
+        self.assertFalse(stats["prompt_tokens_exact_match"])
+        self.assertFalse(result["all_loopy_greedy_parity_pass"])
+
+    def test_saved_prompt_ids_required_in_every_round_and_recomputed_on_rescore(self):
+        self.base["rounds"] = 2
+        row = {"id": "p", "token_ids": self.reference}
+        valid = dict(row, prompt_token_ids=[8])
+        self.baseline["p"]["prompt_token_ids"] = [8]
+        with patch.object(compare, "run_loopy_bench", side_effect=[
+            {"prompts": [valid]}, {"prompts": [row]}
+        ]):
+            result = compare.run_single_stream_suite(
+                **self.base, suite_name="test", assistant_path=None, loopy_specs=["mtp"],
+                llama_modes=[], draft_len=2, draft_conf=None, draft_shortlist=None,
+                skip_synthetic=True, skip_prompts=False, baseline_refs=self.baseline,
+            )
+        self.assertFalse(result["all_loopy_greedy_parity_pass"])
+        row["prompt_token_ids"] = [8]
+        compare.rescore_prompt_parity(result, "saved", self.baseline)
+        self.assertTrue(result["all_loopy_greedy_parity_pass"])
+        self.baseline["p"]["prompt_token_ids"] = [9]
+        compare.rescore_prompt_parity(result, "saved", self.baseline)
+        self.assertFalse(result["all_loopy_greedy_parity_pass"])
+
+    def test_duplicate_rows_cannot_replace_a_missing_round(self):
+        self.base["rounds"] = 2
+        row = {"id": "p", "token_ids": self.reference}
+        with patch.object(compare, "run_loopy_bench", side_effect=[
+            {"prompts": [row, row]}, {"prompts": []}
+        ]):
+            result = compare.run_single_stream_suite(
+                **self.base, suite_name="test", assistant_path=None, loopy_specs=["mtp"],
+                llama_modes=[], draft_len=2, draft_conf=None, draft_shortlist=None,
+                skip_synthetic=True, skip_prompts=False, baseline_refs=self.baseline,
+            )
+        self.assertFalse(result["all_loopy_greedy_parity_pass"])
+
     def test_all_slots_count_even_without_references_or_output(self):
         for second in (dict(self.exact, slot=1, token_ids=[1]), dict(self.exact, slot=1, prompt_id="other"),
                        self.exact, None):
@@ -111,6 +168,29 @@ class TokenParityTest(unittest.TestCase):
         compare.rescore_batch_parity_single(summary)
         self.assertFalse(summary["all_loopy_greedy_parity_pass"])
         self.assertEqual(summary["batch"]["modes"]["loopy:batch2"]["slot_parity"]["total_slots"], 4)
+
+    def test_rescore_without_precision_file_uses_recorded_greedy_runs(self):
+        row = {"id": "p", "token_ids": self.reference, "prompt_token_ids": [5]}
+        main = self.prompts([row], self.baseline)
+        main.update(rounds=1, max_tokens=4, generated_at_utc="2026-01-01", assistant_model=None,
+                    parity_reference="live loopy:off")
+        main["raw_rounds"][0]["prompts"]["loopy:off"] = [dict(row)]
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "bench.json"
+            cmd = [
+                sys.executable, "-B", compare.__file__, "--rescore", src,
+                "--precision-reference", Path(tmp) / "no_precision_ref",
+            ]
+            for prompt_ids, expected in (([5], 0), ([6], 2)):
+                row["prompt_token_ids"] = prompt_ids
+                src.write_text(json.dumps(main), encoding="utf-8")
+                result = subprocess.run(cmd, capture_output=True, text=True)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                scored = json.loads(src.with_suffix(".rescored.json").read_text(encoding="utf-8"))
+                self.assertEqual(scored["all_loopy_greedy_parity_pass"], expected == 0)
+            missing = subprocess.run(cmd + ["--baseline-json", Path(tmp) / "missing"], capture_output=True, text=True)
+            self.assertEqual(missing.returncode, 2)
+            self.assertIn("--baseline-json file does not exist", missing.stderr)
 
     def test_merge_rejects_truncated_overrides_and_writes_diagnostics(self):
         row = {"id": "p", "token_ids": self.reference}
