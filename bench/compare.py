@@ -1337,12 +1337,13 @@ def main() -> int:
     info = model_info(loopy_cmd, args.model)
     args.prompts_json = args.prompts_json.resolve() if args.prompts_json else default_prompts(info)
     is_gemma_model = info["architecture"].startswith("gemma")
-    is_qwen4_model = info["architecture"] == "qwen4exp"
+    # Older inspect binaries only expose the architecture.
+    model_mtp = info.get("builtin_mtp", info["architecture"] == "qwen4exp")
     is_inkling2_model = info["architecture"] in ("inkling2", "inkling2_loop")
     if is_inkling2_model and args.precision_reference == DEFAULT_PRECISION_REFERENCE:
         args.precision_reference = INKLING2_PRECISION_REFERENCE
 
-    builtin_mtp = bool(args.builtin_mtp or (is_qwen4_model and args.assistant is None))
+    builtin_mtp = bool(args.builtin_mtp or (model_mtp and args.assistant is None))
     assistant_path: Path | None = args.assistant
     if assistant_path is None and is_gemma_model and not builtin_mtp:
         assistant_path = default_assistant_path()

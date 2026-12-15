@@ -68,6 +68,7 @@ pub struct InspectReport {
     pub model_name: Option<String>,
     pub architecture: String,
     pub has_chat_template: bool,
+    pub builtin_mtp: bool,
     pub gemma_variant: String,
     pub file_size_bytes: u64,
     pub n_layers: usize,
@@ -197,6 +198,7 @@ fn build_qwen4_report(
         model_name: cfg.model_name.clone(),
         architecture: cfg.arch.clone(),
         has_chat_template: gguf.has_chat_template(),
+        builtin_mtp: cfg.has_mtp(),
         gemma_variant: variant_label,
         file_size_bytes,
         n_layers: cfg.n_trunk_layers,
@@ -311,6 +313,7 @@ fn build_inkling2_report(
         model_name: cfg.model_name.clone(),
         architecture: cfg.arch.clone(),
         has_chat_template: gguf.has_chat_template(),
+        builtin_mtp: false,
         gemma_variant: variant_label,
         file_size_bytes,
         n_layers: cfg.n_phys_layers,
@@ -424,6 +427,7 @@ fn build_gemma4_report(
         model_name: cfg.model_name.clone(),
         architecture: cfg.arch.clone(),
         has_chat_template: gguf.has_chat_template(),
+        builtin_mtp: false,
         gemma_variant: cfg.variant.name().to_string(),
         file_size_bytes,
         n_layers: cfg.n_layers,
@@ -646,6 +650,7 @@ mod tests {
         let gguf = GgufFile::from_bytes(bytes).unwrap();
         let report = build_report("mini_qwen4.gguf".to_string(), &gguf, 4096).unwrap();
         assert_eq!(report.architecture, "qwen4exp");
+        assert!(report.builtin_mtp);
         assert!(report.gemma_variant.starts_with("Qwen4MoE"));
         assert_eq!(report.n_layers, spec.n_trunk_layers);
         assert_eq!(report.n_experts, spec.n_experts);
@@ -655,6 +660,18 @@ mod tests {
         print_report(&report);
         let json = serde_json::to_string(&report).unwrap();
         assert!(json.contains("qwen4exp"));
+    }
+
+    #[test]
+    fn qwen4_can_omit_the_builtin_draft_head() {
+        let spec = MiniQwen4Spec {
+            nextn_predict_layers: 0,
+            ..MiniQwen4Spec::default()
+        };
+        let gguf = GgufFile::from_bytes(build_mini_qwen4_gguf(&spec)).unwrap();
+        let report = build_report("model.gguf".to_string(), &gguf, 4096).unwrap();
+        assert_eq!(report.architecture, "qwen4exp");
+        assert!(!report.builtin_mtp);
     }
 
     #[test]

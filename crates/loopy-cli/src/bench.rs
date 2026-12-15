@@ -532,6 +532,41 @@ fn resolve_prompts_path(
     }
 }
 
+fn prepare_batch_prompts(
+    arch: ModelArch,
+    tokenizer: &Tokenizer,
+    entries: Option<&[PromptEntry]>,
+    max_tokens: Option<usize>,
+    vocab: usize,
+    seed: u32,
+) -> anyhow::Result<(Vec<PreparedPrompt>, usize)> {
+    let prepared = match entries {
+        Some(entries) if !entries.is_empty() => prepare_prompts(arch, tokenizer, entries)?,
+        _ => vec![PreparedPrompt {
+            entry: PromptEntry {
+                id: "synthetic64".to_string(),
+                prompt: String::new(),
+                chat_template: false,
+                enable_thinking: None,
+                formatted_prompt: None,
+                max_tokens,
+                temp: Some(0.0),
+                expected_prompt_tokens: None,
+            },
+            tokens: synthetic_tokens(64, vocab, seed),
+        }],
+    };
+    // Size KV storage from the actual tokenizer output. An expected count in
+    // the prompt file is only a diagnostic and may refer to another model.
+    let max_prompt = prepared.iter().map(|p| p.tokens.len()).max().unwrap_or(0);
+    let capacity = max_prompt
+        .checked_add(max_tokens.unwrap_or(128))
+        .and_then(|n| n.checked_add(64))
+        .ok_or_else(|| anyhow::anyhow!("Batch context length overflow"))?
+        .max(2048);
+    Ok((prepared, capacity))
+}
+
 fn run_batch_suite(
     args: &BenchArgs,
     prompts_entries: Option<&[PromptEntry]>,
@@ -543,16 +578,16 @@ fn run_batch_suite(
     let tokenizer = lw.tokenizer;
 
     let max_batch_req = args.batch.iter().copied().max().unwrap_or(1).clamp(1, MAX_BATCH_SEQS);
-    let max_ctx_needed = if let Some(entries) = prompts_entries {
-        let max_p = entries
-            .iter()
-            .filter_map(|e| e.expected_prompt_tokens)
-            .max()
-            .unwrap_or(2048);
-        (max_p + args.max_tokens.unwrap_or(128) + 64).max(2048)
-    } else {
-        2048
-    };
+    let bos = tokenizer.bos_token_id();
+    let vocab = lw.weights.config().vocab_size.max(1);
+    let (prepared, max_ctx_needed) = prepare_batch_prompts(
+        ModelArch::Gemma4,
+        &tokenizer,
+        prompts_entries,
+        args.max_tokens,
+        vocab,
+        bos,
+    )?;
 
     let mut batch_engine = BatchGemma4Engine::from_weights(
         lw.weights,
@@ -566,33 +601,12 @@ fn run_batch_suite(
     )?;
 
     // Warmup batch slot 0 before timed batch runs.
-    let bos = tokenizer.bos_token_id();
-    let vocab = batch_engine.weights().config().vocab_size.max(1);
     let tok1 = (((bos as usize) + 1) % vocab) as u32;
     let prefill_chunk = EngineConfig::default().default_chunk_size;
     let pre = batch_engine.prefill_slot(0, &[bos, tok1], prefill_chunk, SamplingMode::Greedy)?;
     let _ = batch_engine.step_batch(&[(0, pre.next_token_id)])?;
     batch_engine.clear();
     batch_engine.clear_profile();
-
-    let prepared = match prompts_entries {
-        Some(entries) if !entries.is_empty() => {
-            prepare_prompts(ModelArch::Gemma4, &tokenizer, entries)?
-        }
-        _ => vec![PreparedPrompt {
-            entry: PromptEntry {
-                id: "synthetic64".to_string(),
-                prompt: String::new(),
-                chat_template: false,
-                enable_thinking: None,
-                formatted_prompt: None,
-                max_tokens: args.max_tokens,
-                temp: Some(0.0),
-                expected_prompt_tokens: None,
-            },
-            tokens: synthetic_tokens(64, vocab, bos),
-        }],
-    };
 
     let eos_id = Some(tokenizer.eos_token_id());
     let eog_ids = tokenizer.eog_token_ids().to_vec();
@@ -1155,21 +1169,18 @@ fn execute_qwen4_bench(
         }
 
         let max_batch_req = args.batch.iter().copied().max().unwrap_or(1).clamp(1, MAX_BATCH_SEQS);
-        let max_ctx_needed = if let Some(entries) = prompt_entries {
-            let max_p = entries
-                .iter()
-                .filter_map(|e| e.expected_prompt_tokens)
-                .max()
-                .unwrap_or(3200);
-            (max_p + args.max_tokens.unwrap_or(128) + 64).max(2048)
-        } else {
-            2048
-        };
-
         let active_bytes = weights.active_bytes_per_token() as f64;
         let vocab = weights.config().vocab_size.max(1);
         let seed_tok = 10u32.min((vocab - 1) as u32);
 
+        let (prepared, max_ctx_needed) = prepare_batch_prompts(
+            ModelArch::Qwen4,
+            &tokenizer,
+            prompt_entries,
+            args.max_tokens,
+            vocab,
+            seed_tok,
+        )?;
         let mut batch_engine = BatchQwen4Engine::from_weights(
             weights,
             BatchEngineConfig {
@@ -1186,25 +1197,6 @@ fn execute_qwen4_bench(
         let pre = batch_engine.prefill_slot(0, &warm_toks, prefill_chunk, SamplingMode::Greedy)?;
         let _ = batch_engine.step_batch(&[(0, pre.next_token_id)])?;
         batch_engine.reset_slot(0)?;
-
-        let prepared = match prompt_entries {
-            Some(entries) if !entries.is_empty() => {
-                prepare_prompts(ModelArch::Qwen4, &tokenizer, entries)?
-            }
-            _ => vec![PreparedPrompt {
-                entry: PromptEntry {
-                    id: "synthetic64".to_string(),
-                    prompt: String::new(),
-                    chat_template: false,
-                    enable_thinking: None,
-                    formatted_prompt: None,
-                    max_tokens: args.max_tokens,
-                    temp: Some(0.0),
-                    expected_prompt_tokens: None,
-                },
-                tokens: synthetic_tokens(64, vocab, seed_tok),
-            }],
-        };
 
         let eos_id = Some(tokenizer.eos_token_id());
         let eog_ids = tokenizer.eog_token_ids().to_vec();
@@ -1615,21 +1607,18 @@ fn execute_inkling2_bench(
         }
 
         let max_batch_req = args.batch.iter().copied().max().unwrap_or(1).clamp(1, MAX_BATCH_SEQS);
-        let max_ctx_needed = if let Some(entries) = prompt_entries {
-            let max_p = entries
-                .iter()
-                .filter_map(|e| e.expected_prompt_tokens)
-                .max()
-                .unwrap_or(3200);
-            (max_p + args.max_tokens.unwrap_or(128) + 64).max(2048)
-        } else {
-            2048
-        };
-
         let active_bytes = weights.active_bytes_per_token() as f64;
         let vocab = weights.config().vocab_size_unpadded.max(1);
         let seed_tok = 10u32.min((vocab - 1) as u32);
 
+        let (prepared, max_ctx_needed) = prepare_batch_prompts(
+            ModelArch::Inkling2,
+            &tokenizer,
+            prompt_entries,
+            args.max_tokens,
+            vocab,
+            seed_tok,
+        )?;
         let mut batch_engine = BatchInkling2Engine::from_weights(
             weights,
             BatchEngineConfig {
@@ -1647,25 +1636,6 @@ fn execute_inkling2_bench(
         let _ = batch_engine.step_batch(&[(0, pre.next_token_id)])?;
         batch_engine.reset_slot(0)?;
         batch_engine.reset_profile();
-
-        let prepared = match prompt_entries {
-            Some(entries) if !entries.is_empty() => {
-                prepare_prompts(ModelArch::Inkling2, &tokenizer, entries)?
-            }
-            _ => vec![PreparedPrompt {
-                entry: PromptEntry {
-                    id: "synthetic64".to_string(),
-                    prompt: String::new(),
-                    chat_template: false,
-                    enable_thinking: None,
-                    formatted_prompt: None,
-                    max_tokens: args.max_tokens,
-                    temp: Some(0.0),
-                    expected_prompt_tokens: None,
-                },
-                tokens: synthetic_tokens(64, vocab, seed_tok),
-            }],
-        };
 
         let eos_id = Some(tokenizer.eos_token_id());
         let eog_ids = tokenizer.eog_token_ids().to_vec();
@@ -2082,21 +2052,18 @@ fn execute_inkling2_bench(
             .max()
             .unwrap_or(1)
             .clamp(1, INKLING2_MAX_BATCH_SEQS);
-        let max_ctx_needed = if let Some(entries) = prompt_entries {
-            let max_p = entries
-                .iter()
-                .filter_map(|e| e.expected_prompt_tokens)
-                .max()
-                .unwrap_or(3200);
-            (max_p + args.max_tokens.unwrap_or(128) + 64).max(2048)
-        } else {
-            2048
-        };
-
         let active_bytes = weights.active_bytes_per_token() as f64;
         let vocab = weights.config().vocab_size_unpadded.max(1);
         let seed_tok = 10u32.min((vocab - 1) as u32);
 
+        let (prepared, max_ctx_needed) = prepare_batch_prompts(
+            ModelArch::Inkling2,
+            &tokenizer,
+            prompt_entries,
+            args.max_tokens,
+            vocab,
+            seed_tok,
+        )?;
         let mut batch_engine = BatchInkling2Engine::from_weights(
             weights,
             BatchEngineConfig {
@@ -2113,25 +2080,6 @@ fn execute_inkling2_bench(
         let pre = batch_engine.prefill_slot(0, &warm_toks, prefill_chunk, SamplingMode::Greedy)?;
         let _ = batch_engine.step_batch(&[(0, pre.next_token_id)])?;
         batch_engine.reset_slot(0)?;
-
-        let prepared = match prompt_entries {
-            Some(entries) if !entries.is_empty() => {
-                prepare_prompts(ModelArch::Inkling2, &tokenizer, entries)?
-            }
-            _ => vec![PreparedPrompt {
-                entry: PromptEntry {
-                    id: "synthetic64".to_string(),
-                    prompt: String::new(),
-                    chat_template: false,
-                    enable_thinking: None,
-                    formatted_prompt: None,
-                    max_tokens: args.max_tokens,
-                    temp: Some(0.0),
-                    expected_prompt_tokens: None,
-                },
-                tokens: synthetic_tokens(64, vocab, seed_tok),
-            }],
-        };
 
         let eos_id = Some(tokenizer.eos_token_id());
         let eog_ids = tokenizer.eog_token_ids().to_vec();
@@ -2486,6 +2434,34 @@ mod tests {
             .err()
             .expect("chat requires a template");
         assert!(err.to_string().contains("chat_template to false"));
+    }
+
+    #[test]
+    fn batch_capacity_uses_tokenized_lengths_and_checks_the_budget() {
+        use loopy_gguf::{build_mini_inkling2_gguf, GgufFile, MiniInkling2Spec};
+
+        let gguf = GgufFile::from_bytes(build_mini_inkling2_gguf(&MiniInkling2Spec::default()))
+            .unwrap();
+        let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
+        let mut entries: Vec<PromptEntry> =
+            serde_json::from_str(r#"[{"id":"base","prompt":" Hello "}]"#).unwrap();
+        entries[0].expected_prompt_tokens = Some(usize::MAX);
+        let prepare = |entries: Option<&[PromptEntry]>, max_tokens| {
+            prepare_batch_prompts(
+                ModelArch::Inkling2,
+                &tokenizer,
+                entries,
+                Some(max_tokens),
+                tokenizer.vocab_size(),
+                10,
+            )
+        };
+        let (prompts, capacity) = prepare(Some(&entries), 2048).unwrap();
+        assert_eq!(capacity, prompts[0].tokens.len() + 2048 + 64);
+        let (default_prompts, capacity) = prepare(None, 128).unwrap();
+        assert_eq!(default_prompts[0].tokens.len(), 64);
+        assert_eq!(capacity, 2048);
+        assert!(prepare(Some(&entries), usize::MAX).is_err());
     }
 
     #[test]
