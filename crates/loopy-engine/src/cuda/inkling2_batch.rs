@@ -236,7 +236,7 @@ struct StageKvSlot {
 }
 
 struct BatchBufs {
-    st_buf: u64,
+    st_buf: Arc<CudaBuffer>,
     pool: Vec<u64>,
     mixed: [u64; 3],
     msg: [u64; 4],
@@ -821,7 +821,7 @@ impl BatchInkling2Engine {
         kb::argmax(
             &self.stream,
             &Ink2BatchArgmaxArgs {
-                st: self.bufs.st_buf,
+                st: self.bufs.st_buf.dev_ptr(),
                 logits: self.bufs.lm_logits,
                 b0: 0,
                 n_rows: 1,
@@ -975,14 +975,7 @@ impl BatchInkling2Engine {
 
     fn read_state(&mut self) -> Result<Ink2BatchState> {
         let size = std::mem::size_of::<Ink2BatchState>();
-        unsafe {
-            loopy_cuda::ffi::check_cuda(loopy_cuda::ffi::loopy_cuda_memcpy_d2h(
-                self.st_host.raw_mut_ptr(),
-                self.bufs.st_buf,
-                size as u64,
-                self.stream.raw(),
-            ))?;
-        }
+        self.bufs.st_buf.download_to_pinned_async(&self.stream, &mut self.st_host, size)?;
         self.stream.synchronize()?;
         Ok(self.st_host.read_pod::<Ink2BatchState>()?)
     }
@@ -1084,14 +1077,9 @@ impl BatchInkling2Engine {
 
         self.ensure_capacity(max_pos + 1)?;
         self.st_host.write_pod(&[st])?;
-        unsafe {
-            loopy_cuda::ffi::check_cuda(loopy_cuda::ffi::loopy_cuda_memcpy_h2d(
-                self.bufs.st_buf,
-                self.st_host.raw_ptr(),
-                std::mem::size_of::<Ink2BatchState>() as u64,
-                self.stream.raw(),
-            ))?;
-        }
+        self.bufs.st_buf.upload_from_pinned_async(
+            &self.stream, &self.st_host, std::mem::size_of::<Ink2BatchState>(),
+        )?;
 
         let n_kv_heads = cfg.n_kv_heads;
         let full_splits = split_bucket(max_pos + 1, n_active, n_kv_heads, self.sm_count);
@@ -1186,7 +1174,7 @@ impl BatchInkling2Engine {
             &self.stream,
             &Ink2BatchEmbedArgs {
                 embd: self.weights.token_embd,
-                st: b.st_buf,
+                st: b.st_buf.dev_ptr(),
                 gamma: self.weights.token_norm,
                 out: b.pool[self.plan.x0],
                 n_active: n_u32,
@@ -1324,7 +1312,7 @@ impl BatchInkling2Engine {
             kb::attn(
                 &self.stream,
                 &Ink2BatchAttnArgs {
-                    st: b.st_buf,
+                    st: b.st_buf.dev_ptr(),
                     q_raw: b.q_raw,
                     k_raw: b.k_raw,
                     v_raw: b.v_raw,
@@ -1395,7 +1383,7 @@ impl BatchInkling2Engine {
             kb::post_conv_resid(
                 &self.stream,
                 &Ink2BatchPostArgs {
-                    st: b.st_buf,
+                    st: b.st_buf.dev_ptr(),
                     y: b.wo_out,
                     conv_w: lw.attn_post_conv,
                     hist: cs.hist.dev_ptr(),
@@ -1626,7 +1614,7 @@ impl BatchInkling2Engine {
             kb::moe_combine_post_conv(
                 &self.stream,
                 &Ink2BatchCombinePostArgs {
-                    st: b.st_buf,
+                    st: b.st_buf.dev_ptr(),
                     y: b.y,
                     slot_pos: b.slot_pos,
                     weight: b.weight,
@@ -1748,7 +1736,7 @@ impl BatchInkling2Engine {
             kb::argmax_partials(
                 &self.stream,
                 &Ink2BatchArgmaxPartArgs {
-                    st: b.st_buf,
+                    st: b.st_buf.dev_ptr(),
                     part_val: b.lm_part_val,
                     part_idx: b.lm_part_idx,
                     b0: 0,
@@ -1764,7 +1752,7 @@ impl BatchInkling2Engine {
                 kb::argmax(
                     &self.stream,
                     &Ink2BatchArgmaxArgs {
-                        st: b.st_buf,
+                        st: b.st_buf.dev_ptr(),
                         logits: b.lm_logits,
                         b0: b0 as u32,
                         n_rows: cnt as u32,
@@ -2303,7 +2291,7 @@ fn alloc_batch_bufs(
     let rank = cfg.loop_gate_rank.max(1);
     let rank_pad = rank.next_multiple_of(32);
 
-    let st_buf = alloc(std::mem::size_of::<Ink2BatchState>(), "ink2b.state", true)?.dev_ptr();
+    let st_buf = alloc(std::mem::size_of::<Ink2BatchState>(), "ink2b.state", true)?;
     let f = |rows: usize, floats: usize, label: &str| -> Result<u64> {
         Ok(alloc(rows * floats * 4, label, false)?.dev_ptr())
     };

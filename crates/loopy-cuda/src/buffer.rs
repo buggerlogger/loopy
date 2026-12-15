@@ -1,12 +1,15 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-use crate::device::{CudaDevice, CudaStream};
+use crate::device::{CudaDevice, CudaStream, PendingCopy};
 use crate::error::{CudaError, Result};
 use crate::ffi;
 
+/// Page-locked host storage. A queued copy retains its stream until this
+/// buffer is accessed by the CPU, used on a different stream, or dropped.
 pub struct PinnedHostBuffer {
+    pending: Mutex<Option<PendingCopy>>,
     ptr: u64,
     len: usize,
 }
@@ -26,6 +29,7 @@ impl PinnedHostBuffer {
         // padding before any safe API can expose it as a byte slice.
         unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, alloc_bytes) };
         Ok(Self {
+            pending: Mutex::default(),
             ptr,
             len: alloc_bytes,
         })
@@ -41,24 +45,61 @@ impl PinnedHostBuffer {
         self.len == 0
     }
 
+    pub(crate) fn enqueue(
+        &self,
+        stream: &CudaStream,
+        copy: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let mut pending = self.pending.lock().unwrap();
+        // Copies on one stream are ordered and share a single completion point.
+        if let Some(prev) = pending.as_ref() {
+            if !prev.on(stream) {
+                prev.wait()?;
+            }
+        }
+        *pending = Some(stream.enqueue_pinned(copy)?);
+        Ok(())
+    }
+
+    pub fn wait(&self) -> Result<()> {
+        let mut pending = self.pending.lock().unwrap();
+        if let Some(copy) = pending.as_ref() {
+            copy.wait()?;
+            *pending = None;
+        }
+        Ok(())
+    }
+
+    fn try_slice(&self) -> Result<&[u8]> {
+        self.wait()?;
+        Ok(unsafe { std::slice::from_raw_parts(self.ptr as *const u8, self.len) })
+    }
+
+    fn try_mut_slice(&mut self) -> Result<&mut [u8]> {
+        self.wait()?;
+        Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut u8, self.len) })
+    }
+
     #[inline]
     pub fn as_slice(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.ptr as usize as *const u8, self.len) }
+        self.try_slice().expect("pinned host copy failed")
     }
 
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        unsafe { std::slice::from_raw_parts_mut(self.ptr as usize as *mut u8, self.len) }
+        self.try_mut_slice().expect("pinned host copy failed")
     }
 
+    /// Raw access does not wait for, or track, transfers. Synchronize before dereferencing.
     #[inline]
     pub fn raw_ptr(&self) -> *const libc::c_void {
-        self.ptr as usize as *const libc::c_void
+        self.ptr as *const libc::c_void
     }
 
+    /// Raw access does not wait for, or track, transfers. Synchronize before dereferencing.
     #[inline]
     pub fn raw_mut_ptr(&mut self) -> *mut libc::c_void {
-        self.ptr as usize as *mut libc::c_void
+        self.ptr as *mut libc::c_void
     }
 
     pub fn write_pod<T: IntoBytes + Immutable>(&mut self, slice: &[T]) -> Result<usize> {
@@ -69,7 +110,7 @@ impl PinnedHostBuffer {
                 self.len
             )));
         }
-        self.as_mut_slice()[..bytes].copy_from_slice(slice.as_bytes());
+        self.try_mut_slice()?[..bytes].copy_from_slice(slice.as_bytes());
         Ok(bytes)
     }
 
@@ -81,13 +122,13 @@ impl PinnedHostBuffer {
                 self.len
             )));
         }
-        Ok(T::read_from_bytes(&self.as_slice()[..bytes]).expect("checked POD size"))
+        Ok(T::read_from_bytes(&self.try_slice()?[..bytes]).expect("checked POD size"))
     }
 
     pub fn read_pod_vec<T: Copy + FromBytes + IntoBytes>(&self, count: usize) -> Result<Vec<T>> {
-        let bytes = count.checked_mul(std::mem::size_of::<T>()).ok_or_else(|| {
-            CudaError::OutOfBounds(format!("pinned read overflow count={count}"))
-        })?;
+        let bytes = count
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or_else(|| CudaError::OutOfBounds(format!("pinned read overflow count={count}")))?;
         if bytes > self.len {
             return Err(CudaError::OutOfBounds(format!(
                 "pinned read {bytes} bytes exceeds buffer {}",
@@ -95,14 +136,16 @@ impl PinnedHostBuffer {
             )));
         }
         let mut out = T::new_vec_zeroed(count).expect("checked POD allocation");
-        out.as_mut_bytes().copy_from_slice(&self.as_slice()[..bytes]);
+        out.as_mut_bytes()
+            .copy_from_slice(&self.try_slice()?[..bytes]);
         Ok(out)
     }
 }
 
 impl Drop for PinnedHostBuffer {
     fn drop(&mut self) {
-        if self.ptr != 0 {
+        // A failed wait cannot prove it is safe to free the DMA target.
+        if self.ptr != 0 && self.wait().is_ok() {
             unsafe {
                 let _ = ffi::loopy_cuda_free_host(self.ptr);
             }
@@ -122,7 +165,9 @@ unsafe impl Sync for CudaBuffer {}
 
 impl CudaBuffer {
     pub fn alloc_uninit(device: CudaDevice, bytes: usize) -> Result<Arc<Self>> {
-        let alloc_bytes = bytes.max(16).checked_next_multiple_of(16)
+        let alloc_bytes = bytes
+            .max(16)
+            .checked_next_multiple_of(16)
             .ok_or_else(|| CudaError::OutOfBounds("device allocation overflow".into()))?;
         let mut dev_ptr = 0u64;
         ffi::check_cuda(unsafe { ffi::loopy_cuda_malloc(alloc_bytes as u64, &mut dev_ptr) })?;
@@ -222,19 +267,30 @@ impl CudaBuffer {
                 self.len
             )));
         }
-        ffi::check_cuda(unsafe {
-            ffi::loopy_cuda_memcpy_h2d(
-                self.dev_ptr,
-                data.as_ptr() as *const libc::c_void,
-                data.len() as u64,
-                stream.raw(),
-            )
-        })
+        stream.upload_owned(self.dev_ptr, data)
     }
 
     pub fn upload_sync(&self, stream: &CudaStream, data: &[u8]) -> Result<()> {
-        self.upload_async(stream, data)?;
-        stream.synchronize()
+        if data.len() > self.len {
+            return Err(CudaError::OutOfBounds(format!(
+                "upload {} bytes exceeds buffer {}",
+                data.len(),
+                self.len
+            )));
+        }
+        if data.is_empty() {
+            return stream.synchronize();
+        }
+        stream.copy_sync(|| {
+            ffi::check_cuda(unsafe {
+                ffi::loopy_cuda_memcpy_h2d(
+                    self.dev_ptr,
+                    data.as_ptr().cast(),
+                    data.len() as u64,
+                    stream.raw(),
+                )
+            })
+        })
     }
 
     pub fn download_sync(&self, stream: &CudaStream, dst: &mut [u8]) -> Result<()> {
@@ -248,15 +304,16 @@ impl CudaBuffer {
                 self.len
             )));
         }
-        ffi::check_cuda(unsafe {
-            ffi::loopy_cuda_memcpy_d2h(
-                dst.as_mut_ptr() as *mut libc::c_void,
-                self.dev_ptr,
-                dst.len() as u64,
-                stream.raw(),
-            )
-        })?;
-        stream.synchronize()
+        stream.copy_sync(|| {
+            ffi::check_cuda(unsafe {
+                ffi::loopy_cuda_memcpy_d2h(
+                    dst.as_mut_ptr().cast(),
+                    self.dev_ptr,
+                    dst.len() as u64,
+                    stream.raw(),
+                )
+            })
+        })
     }
 
     pub fn upload_pod_async<T: IntoBytes + Immutable>(
@@ -273,18 +330,35 @@ impl CudaBuffer {
         pinned: &PinnedHostBuffer,
         bytes: usize,
     ) -> Result<()> {
+        self.upload_pinned_at(stream, 0, pinned, bytes)
+    }
+
+    pub(crate) fn upload_pinned_at(
+        &self,
+        stream: &CudaStream,
+        offset: usize,
+        pinned: &PinnedHostBuffer,
+        bytes: usize,
+    ) -> Result<()> {
         if bytes == 0 {
             return Ok(());
         }
-        if bytes > self.len || bytes > pinned.len() {
+        if offset.checked_add(bytes).is_none_or(|end| end > self.len) || bytes > pinned.len() {
             return Err(CudaError::OutOfBounds(format!(
-                "pinned H2D {bytes} bytes exceeds dev={} or host={}",
+                "pinned H2D {bytes} bytes at {offset} exceeds dev={} or host={}",
                 self.len,
                 pinned.len()
             )));
         }
-        ffi::check_cuda(unsafe {
-            ffi::loopy_cuda_memcpy_h2d(self.dev_ptr, pinned.raw_ptr(), bytes as u64, stream.raw())
+        pinned.enqueue(stream, || {
+            ffi::check_cuda(unsafe {
+                ffi::loopy_cuda_memcpy_h2d(
+                    self.dev_ptr + offset as u64,
+                    pinned.raw_ptr(),
+                    bytes as u64,
+                    stream.raw(),
+                )
+            })
         })
     }
 
@@ -304,13 +378,11 @@ impl CudaBuffer {
                 pinned.len()
             )));
         }
-        ffi::check_cuda(unsafe {
-            ffi::loopy_cuda_memcpy_d2h(
-                pinned.raw_mut_ptr(),
-                self.dev_ptr,
-                bytes as u64,
-                stream.raw(),
-            )
+        let dst = pinned.raw_mut_ptr();
+        pinned.enqueue(stream, || {
+            ffi::check_cuda(unsafe {
+                ffi::loopy_cuda_memcpy_d2h(dst, self.dev_ptr, bytes as u64, stream.raw())
+            })
         })
     }
 
@@ -320,7 +392,10 @@ impl CudaBuffer {
         count: usize,
     ) -> Result<Vec<T>> {
         if count > self.len / std::mem::size_of::<T>() {
-            return Err(CudaError::OutOfBounds(format!("read {count} words exceeds buffer {}", self.len)));
+            return Err(CudaError::OutOfBounds(format!(
+                "read {count} words exceeds buffer {}",
+                self.len
+            )));
         }
         let mut out = T::new_vec_zeroed(count).expect("checked POD allocation");
         self.download_sync(stream, out.as_mut_bytes())?;
@@ -372,7 +447,11 @@ impl std::fmt::Debug for CudaBufferView {
 
 impl CudaBufferView {
     fn validate(&self) -> Result<()> {
-        if self.offset.checked_add(self.len).is_none_or(|end| end > self.buffer.len()) {
+        if self
+            .offset
+            .checked_add(self.len)
+            .is_none_or(|end| end > self.buffer.len())
+        {
             return Err(CudaError::OutOfBounds("invalid CUDA buffer view".into()));
         }
         Ok(())

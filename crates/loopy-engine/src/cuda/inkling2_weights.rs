@@ -192,9 +192,9 @@ impl<'a> Uploader<'a> {
             self.stager.finish(stream)?;
             self.raw_tmp = Some(self.device.alloc_uninit(need.next_power_of_two(), Some("ink2.repack"))?);
         }
-        let dst = self.raw_tmp.as_ref().unwrap().dev_ptr();
+        let dst = self.raw_tmp.as_ref().unwrap();
         self.stager.put(stream, dst, raw)?;
-        Ok(dst)
+        Ok(dst.dev_ptr())
     }
 
     /// Device address of a zeroed u32 counter for the NVFP4 tensor `name`.
@@ -246,7 +246,7 @@ impl<'a> Uploader<'a> {
         let buf = self.alloc(bytes.len(), label)?;
         let device = self.device.clone();
         let stream = device.default_stream();
-        self.stager.put(stream, buf.dev_ptr(), bytes)?;
+        self.stager.put(stream, &buf, bytes)?;
         Ok(buf.dev_ptr())
     }
 
