@@ -3692,6 +3692,55 @@ fn test_cuda_qwen4_moe_d4_parity() {
 }
 
 #[test]
+fn test_cuda_qwen4_grouped_rmsnorm_in_place() {
+    use loopy_cuda::{CudaDevice, CudaKernels, CudaStream};
+
+    let device = CudaDevice::new(0).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = CudaKernels::new();
+    let eps = 1e-6f32;
+    // Scalar, two float4s per thread, and the wide two-pass float4 path.
+    for d in [259usize, 2048, 2052] {
+        let hc = 2;
+        let x: Vec<_> = (0..hc * d).map(|i| (i % 79) as f32 * 0.02 - 0.75).collect();
+        let w: Vec<_> = (0..hc * d).map(|i| 0.5 + (i % 47) as f32 * 0.02).collect();
+        let weight = device.alloc_f32_init(&w, None).unwrap();
+        let out = device.alloc_uninit(x.len() * 4, None).unwrap();
+        for w_ptr in [0, weight.dev_ptr()] {
+            let input = device.alloc_f32_init(&x, None).unwrap();
+            let run = |dst| {
+                kernels
+                    .qwen4_grouped_rmsnorm(
+                        &stream,
+                        input.dev_ptr(),
+                        w_ptr,
+                        1,
+                        hc as u32,
+                        d as u32,
+                        eps,
+                        dst,
+                    )
+                    .unwrap();
+            };
+            run(out.dev_ptr());
+            run(input.dev_ptr());
+            let got = input.read_f32(&stream, x.len()).unwrap();
+            let separate = out.read_f32(&stream, x.len()).unwrap();
+            assert_eq!(got, separate, "in-place output for d={d}");
+            for (g, row) in x.chunks_exact(d).enumerate() {
+                let ms = row.iter().map(|&v| (v as f64).powi(2)).sum::<f64>() / d as f64;
+                let inv = (ms + eps as f64).sqrt().recip() as f32;
+                for (i, &v) in row.iter().enumerate() {
+                    let j = g * d + i;
+                    let want = v * inv * if w_ptr == 0 { 1.0 } else { w[j] };
+                    assert!((got[j] - want).abs() < 1e-5, "d={d} index={j}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn test_cuda_qwen4_hc_postnorm_down_parity() {
     use loopy_cuda::{CudaDevice, CudaKernels, CudaStream};
     let device = CudaDevice::new(0).expect("cuda device");

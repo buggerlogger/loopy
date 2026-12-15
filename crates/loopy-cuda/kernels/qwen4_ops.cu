@@ -133,13 +133,13 @@ __global__ void qwen4_hc_init_kernel(
 
 template <bool kPdl = true>
 __global__ void qwen4_grouped_rmsnorm_kernel(
-    const float* __restrict__ x,       // [n_tok, hc, d]
+    const float* x,                    // [n_tok, hc, d]
     const float* __restrict__ w,       // [hc, d] (optional)
     uint32_t n_tok,
     uint32_t hc,
     uint32_t d,
     float eps,
-    float* __restrict__ out            // [n_tok, hc, d] (may alias x)
+    float* out                         // [n_tok, hc, d] (may alias x)
 ) {
     LOOPY_PDL_ENTRY_IF(kPdl);
     __shared__ float smem_warp[8];
@@ -151,6 +151,9 @@ __global__ void qwen4_grouped_rmsnorm_kernel(
     const float* xs = x + base;
     float* os = out + base;
     const float* ws = (w != nullptr) ? (w + static_cast<size_t>(s) * d) : nullptr;
+    // The wide and scalar paths reread x while loading weights. nvcc 12.9
+    // can attribute both loads to the same instruction source line. Use
+    // coherent L1 loads for both there so the PDL check stays unambiguous.
 
     float sq = 0.0f;
     if ((d & 3u) == 0u) {
@@ -210,7 +213,7 @@ __global__ void qwen4_grouped_rmsnorm_kernel(
                 const float4* w4 = reinterpret_cast<const float4*>(ws);
                 for (uint32_t i = threadIdx.x; i < d4; i += blockDim.x) {
                     const float4 v = loopy_ld_act(&x4[i]);
-                    const float4 g = __ldg(&w4[i]);
+                    const float4 g = __ldca(&w4[i]);
                     o4[i] = make_float4(v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z, v.w * inv * g.w);
                 }
             } else {
@@ -229,7 +232,7 @@ __global__ void qwen4_grouped_rmsnorm_kernel(
         const float inv = rsqrtf((sq / static_cast<float>(d)) + eps);
         for (uint32_t i = threadIdx.x; i < d; i += blockDim.x) {
             const float v = loopy_ld_act(&xs[i]);
-            const float g = (ws != nullptr) ? __ldg(&ws[i]) : 1.0f;
+            const float g = (ws != nullptr) ? __ldca(&ws[i]) : 1.0f;
             os[i] = v * inv * g;
         }
     }
