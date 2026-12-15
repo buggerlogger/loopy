@@ -210,6 +210,8 @@ pub struct BatchBenchResult {
     pub mean_ttft_ms: f64,
     pub eff_gb_s: f64,
     pub peak_rss_bytes: u64,
+    /// Record the actual input once for all slots sharing a prompt.
+    pub prompt_token_ids: BTreeMap<String, Vec<u32>>,
     pub streams: Vec<BatchStreamResult>,
 }
 
@@ -492,7 +494,18 @@ fn bench_tg(
 pub(crate) fn load_prompts_file(path: &Path) -> anyhow::Result<Vec<PromptEntry>> {
     let raw = std::fs::read_to_string(path)?;
     let parsed: PromptSuiteFile = serde_json::from_str(&raw)?;
-    Ok(parsed.into_prompts())
+    let prompts = parsed.into_prompts();
+    anyhow::ensure!(!prompts.is_empty(), "Prompt suite is empty: {}", path.display());
+    let mut ids = std::collections::HashSet::with_capacity(prompts.len());
+    for prompt in &prompts {
+        anyhow::ensure!(
+            !prompt.id.trim().is_empty() && ids.insert(&prompt.id),
+            "Empty or duplicate prompt ID '{}' in {}",
+            prompt.id,
+            path.display()
+        );
+    }
+    Ok(prompts)
 }
 
 fn inkling2_has_chat_template(model_path: &Path) -> bool {
@@ -567,6 +580,14 @@ fn prepare_batch_prompts(
     Ok((prepared, capacity))
 }
 
+fn batch_token_ids(prepared: &[PreparedPrompt], batch_size: usize) -> BTreeMap<String, Vec<u32>> {
+    prepared
+        .iter()
+        .take(batch_size)
+        .map(|p| (p.entry.id.clone(), p.tokens.clone()))
+        .collect()
+}
+
 fn run_batch_suite(
     args: &BenchArgs,
     prompts_entries: Option<&[PromptEntry]>,
@@ -614,13 +635,8 @@ fn run_batch_suite(
 
     for &req_b in &args.batch {
         let b = req_b.clamp(1, MAX_BATCH_SEQS);
-        let mut slot_prompts: Vec<&[u32]> = Vec::with_capacity(b);
-        let mut slot_ids: Vec<String> = Vec::with_capacity(b);
-        for slot in 0..b {
-            let p = &prepared[slot % prepared.len()];
-            slot_prompts.push(&p.tokens);
-            slot_ids.push(p.entry.id.clone());
-        }
+        let slots: Vec<_> = prepared.iter().cycle().take(b).collect();
+        let slot_prompts: Vec<_> = slots.iter().map(|p| p.tokens.as_slice()).collect();
 
         batch_engine.clear();
         batch_engine.clear_profile();
@@ -666,7 +682,7 @@ fn run_batch_suite(
             sum_stream_decode += dec_tok_s;
             streams_out.push(BatchStreamResult {
                 slot: s.slot,
-                prompt_id: slot_ids[s.request_index].clone(),
+                prompt_id: slots[s.request_index].entry.id.clone(),
                 prompt_tokens: s.prompt_tokens,
                 generated_tokens: s.generated.len(),
                 ttft_ms: s.ttft_ms,
@@ -696,6 +712,7 @@ fn run_batch_suite(
                 mean_ttft_ms,
                 eff_gb_s,
                 peak_rss_bytes: rss,
+                prompt_token_ids: batch_token_ids(&prepared, b),
                 streams: streams_out,
             },
         );
@@ -1204,13 +1221,8 @@ fn execute_qwen4_bench(
 
         for &req_b in &args.batch {
             let b = req_b.clamp(1, MAX_BATCH_SEQS);
-            let mut slot_prompts: Vec<&[u32]> = Vec::with_capacity(b);
-            let mut slot_ids: Vec<String> = Vec::with_capacity(b);
-            for slot in 0..b {
-                let p = &prepared[slot % prepared.len()];
-                slot_prompts.push(&p.tokens);
-                slot_ids.push(p.entry.id.clone());
-            }
+            let slots: Vec<_> = prepared.iter().cycle().take(b).collect();
+            let slot_prompts: Vec<_> = slots.iter().map(|p| p.tokens.as_slice()).collect();
 
             let prof = profile_range_enabled();
             if prof {
@@ -1268,7 +1280,7 @@ fn execute_qwen4_bench(
                 sum_stream_decode += dec_tok_s;
                 streams_out.push(BatchStreamResult {
                     slot: s.slot,
-                    prompt_id: slot_ids[s.request_index].clone(),
+                    prompt_id: slots[s.request_index].entry.id.clone(),
                     prompt_tokens: s.prompt_tokens,
                     generated_tokens: s.generated.len(),
                     ttft_ms: s.ttft_ms,
@@ -1298,6 +1310,7 @@ fn execute_qwen4_bench(
                     mean_ttft_ms,
                     eff_gb_s,
                     peak_rss_bytes: rss,
+                    prompt_token_ids: batch_token_ids(&prepared, b),
                     streams: streams_out,
                 },
             );
@@ -1643,13 +1656,8 @@ fn execute_inkling2_bench(
 
         for &req_b in &args.batch {
             let b = req_b.clamp(1, MAX_BATCH_SEQS);
-            let mut slot_prompts: Vec<&[u32]> = Vec::with_capacity(b);
-            let mut slot_ids: Vec<String> = Vec::with_capacity(b);
-            for slot in 0..b {
-                let p = &prepared[slot % prepared.len()];
-                slot_prompts.push(&p.tokens);
-                slot_ids.push(p.entry.id.clone());
-            }
+            let slots: Vec<_> = prepared.iter().cycle().take(b).collect();
+            let slot_prompts: Vec<_> = slots.iter().map(|p| p.tokens.as_slice()).collect();
 
             let t0 = Instant::now();
             let stats = batch_engine.generate_batch_greedy(
@@ -1702,7 +1710,7 @@ fn execute_inkling2_bench(
                 sum_stream_decode += dec_tok_s;
                 streams_out.push(BatchStreamResult {
                     slot: s.slot,
-                    prompt_id: slot_ids[s.request_index].clone(),
+                    prompt_id: slots[s.request_index].entry.id.clone(),
                     prompt_tokens: s.prompt_tokens,
                     generated_tokens: s.generated.len(),
                     ttft_ms: s.ttft_ms,
@@ -1732,6 +1740,7 @@ fn execute_inkling2_bench(
                     mean_ttft_ms,
                     eff_gb_s,
                     peak_rss_bytes: rss,
+                    prompt_token_ids: batch_token_ids(&prepared, b),
                     streams: streams_out,
                 },
             );
@@ -2087,13 +2096,8 @@ fn execute_inkling2_bench(
 
         for &req_b in &args.batch {
             let b = req_b.clamp(1, INKLING2_MAX_BATCH_SEQS);
-            let mut slot_prompts: Vec<&[u32]> = Vec::with_capacity(b);
-            let mut slot_ids: Vec<String> = Vec::with_capacity(b);
-            for slot in 0..b {
-                let p = &prepared[slot % prepared.len()];
-                slot_prompts.push(&p.tokens);
-                slot_ids.push(p.entry.id.clone());
-            }
+            let slots: Vec<_> = prepared.iter().cycle().take(b).collect();
+            let slot_prompts: Vec<_> = slots.iter().map(|p| p.tokens.as_slice()).collect();
 
             let prof = profile_range_enabled();
             if prof {
@@ -2147,7 +2151,7 @@ fn execute_inkling2_bench(
                 sum_stream_decode += dec_tok_s;
                 streams_out.push(BatchStreamResult {
                     slot: s.slot,
-                    prompt_id: slot_ids[s.request_index].clone(),
+                    prompt_id: slots[s.request_index].entry.id.clone(),
                     prompt_tokens: s.prompt_tokens,
                     generated_tokens: s.generated.len(),
                     ttft_ms: s.ttft_ms,
@@ -2177,6 +2181,7 @@ fn execute_inkling2_bench(
                     mean_ttft_ms,
                     eff_gb_s,
                     peak_rss_bytes: rss,
+                    prompt_token_ids: batch_token_ids(&prepared, b),
                     streams: streams_out,
                 },
             );
@@ -2458,6 +2463,9 @@ mod tests {
         };
         let (prompts, capacity) = prepare(Some(&entries), 2048).unwrap();
         assert_eq!(capacity, prompts[0].tokens.len() + 2048 + 64);
+        let ids = batch_token_ids(&prompts, 16);
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids["base"], prompts[0].tokens);
         let (default_prompts, capacity) = prepare(None, 128).unwrap();
         assert_eq!(default_prompts[0].tokens.len(), 64);
         assert_eq!(capacity, 2048);
@@ -2543,6 +2551,7 @@ mod tests {
                         mean_ttft_ms: 55.0,
                         eff_gb_s: 280.0,
                         peak_rss_bytes: 1024,
+                        prompt_token_ids: BTreeMap::from([("short_qa".to_string(), vec![2, 105])]),
                         streams: vec![BatchStreamResult {
                             slot: 0,
                             prompt_id: "short_qa".to_string(),

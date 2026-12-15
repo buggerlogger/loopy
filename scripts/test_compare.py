@@ -151,6 +151,27 @@ class TokenParityTest(unittest.TestCase):
         self.assertTrue(self.batch(streams, self.baseline)["all_loopy_batch_parity_pass"])
         self.assertFalse(self.batch(streams, {})["all_loopy_batch_parity_pass"])
 
+    def test_batch_input_check_covers_reused_prompts_and_incomplete_rounds(self):
+        row = dict(self.exact, prompt_tokens=2)
+        streams = [row, dict(row, slot=1)]
+        ref = {"p": {"token_ids": self.reference, "prompt_token_ids": [5, 6]}}
+        entry = {"streams": streams, "prompt_token_ids": {"p": [5, 6]}}
+        good = compare.score_batch_slots([entry], ref, 4, 2)
+        self.assertTrue(good["all_pass"])
+        self.assertEqual(good["input_ids_checked_slots"], 2)
+        for incomplete in ({"streams": streams}, dict(entry, prompt_token_ids={"p": [6, 5]})):
+            parity = compare.score_batch_slots([entry, incomplete], ref, 4, 2)
+            self.assertFalse(parity["all_pass"])
+            self.assertEqual(parity["passed_slots"], 2)
+            self.assertEqual(parity["first_failure"]["round"], 2)
+
+        archived = {"streams": streams}
+        result = compare.score_batch_slots([archived], ref, 4, 2)
+        self.assertTrue(result["all_pass"])
+        self.assertEqual(result["input_ids_checked_slots"], 0)
+        row["prompt_tokens"] = 1
+        self.assertFalse(compare.score_batch_slots([archived], ref, 4, 2)["all_pass"])
+
     def test_rescoring_updates_legacy_alias_and_overall_status(self):
         summary = {
             "max_tokens": 4, "rounds": 1,

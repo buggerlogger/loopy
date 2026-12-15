@@ -226,21 +226,33 @@ def score_prompt_rounds(
 
 
 def score_batch_slots(
-    entries: list[dict[str, Any]], refs: dict[str, list[int]], max_tokens: int, batch_size: int
+    entries: list[dict[str, Any]], refs: dict[str, dict[str, Any]], max_tokens: int, batch_size: int
 ) -> dict[str, Any]:
     """Count every scheduled slot, including missing outputs and missing references."""
-    passed = total = 0
+    passed = total = checked_inputs = 0
     first = None
+    # Reports from earlier releases only contain the input token count.
+    has_inputs = any("prompt_token_ids" in entry for entry in entries)
     for round_number, entry in enumerate(entries, 1):
         streams = entry.get("streams") or []
+        inputs = entry.get("prompt_token_ids") or {}
         expected = batch_size or len(streams)
         seen = set()
         for index, stream in enumerate(streams):
             slot = stream.get("slot", index)
             pid = stream.get("prompt_id")
             got = [int(t) for t in stream.get("token_ids") or []]
-            parity = check_token_parity(got, (refs.get(pid) or [])[:max_tokens])
-            if not isinstance(slot, int) or slot not in range(expected) or slot in seen:
+            ref = refs.get(pid) or {}
+            parity = check_token_parity(got, (ref.get("token_ids") or [])[:max_tokens])
+            ref_inputs = ref.get("prompt_token_ids") or []
+            if ref_inputs:
+                if has_inputs:
+                    checked_inputs += 1
+                    if inputs.get(pid) != ref_inputs:
+                        parity.update(exact_match=False, note="missing or different batch prompt tokens")
+                if stream.get("prompt_tokens", len(ref_inputs)) != len(ref_inputs):
+                    parity.update(exact_match=False, note="different batch prompt length")
+            if type(slot) is not int or slot not in range(expected) or slot in seen:
                 parity.update(exact_match=False, note="invalid or duplicate batch slot")
             else:
                 seen.add(slot)
@@ -254,6 +266,7 @@ def score_batch_slots(
             first = {"round": round_number, "slot": missing, "note": "missing batch slot"}
     return {
         "passed_slots": passed,
+        "input_ids_checked_slots": checked_inputs,
         "total_slots": total,
         "all_pass": total > 0 and passed == total and first is None,
         "first_failure": first,
@@ -739,7 +752,7 @@ def run_batch_suite(
     no_pack: bool,
     loopy_only: bool,
     baseline_refs: dict[str, dict[str, Any]],
-    fallback_refs: dict[str, list[int]] | None = None,
+    fallback_refs: dict[str, dict[str, Any]] | None = None,
     llama_stored: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     samples: dict[str, list[dict[str, Any]]] = {}
@@ -813,14 +826,14 @@ def run_batch_suite(
     for pid, row in baseline_refs.items():
         ids = saved_greedy_tokens(row, max_tokens)
         if ids:
-            refs[pid] = ids
+            refs[pid] = {"token_ids": ids, "prompt_token_ids": row.get("prompt_token_ids")}
     # In a batch-only interleaved run, llama can still provide an independent
     # reference. Never use a loopy batch as evidence for its own correctness.
     live_llama = {}
     for entry in samples.get(llama_label, []):
         for stream in entry.get("streams") or []:
             if stream.get("prompt_id") and stream.get("token_ids"):
-                live_llama.setdefault(stream["prompt_id"], stream["token_ids"])
+                live_llama.setdefault(stream["prompt_id"], stream)
 
     for label, entries in samples.items():
         references = {**live_llama, **refs} if label == loopy_label else refs
@@ -934,13 +947,6 @@ def single_stream_rows(summary: dict[str, Any], label: str) -> dict[str, dict[st
     return refs
 
 
-def single_stream_refs(summary: dict[str, Any], label: str) -> dict[str, list[int]]:
-    return {
-        pid: [int(t) for t in row["token_ids"]]
-        for pid, row in single_stream_rows(summary, label).items()
-    }
-
-
 def rescore_prompt_parity(
     summary: dict[str, Any], reference_label: str, baseline: dict[str, dict[str, Any]] | None = None
 ) -> None:
@@ -993,9 +999,9 @@ def rescore_batch_parity_single(summary: dict[str, Any]) -> None:
     rescore_batch_parity(summary, None)
 
 
-def rescore_batch_parity(summary: dict[str, Any], common: dict[str, list[int]] | None) -> None:
+def rescore_batch_parity(summary: dict[str, Any], common: dict[str, dict[str, Any]] | None) -> None:
     labels = {"loopy": "loopy:off", "llama": "llama:none"}
-    refs = {engine: single_stream_refs(summary, label) for engine, label in labels.items()}
+    refs = {engine: single_stream_rows(summary, label) for engine, label in labels.items()}
     max_tokens = int(summary.get("max_tokens", 128))
     for batch in summary.get("batches") or ([summary["batch"]] if summary.get("batch") else []):
         rounds = batch.get("raw_rounds") or []
@@ -1157,11 +1163,14 @@ def rescore(args: argparse.Namespace) -> int:
         data = json.loads(args.baseline_json.read_text(encoding="utf-8"))
         budget = int(summary["max_tokens"])
         baseline = data.get("reference_prompts") or {}
-        refs = {pid: saved_greedy_tokens(row, budget) for pid, row in baseline.items()}
+        refs = {
+            pid: {"token_ids": saved_greedy_tokens(row, budget), "prompt_token_ids": row.get("prompt_token_ids")}
+            for pid, row in baseline.items()
+        }
         rescore_prompt_parity(summary, str(args.baseline_json), baseline)
     else:
         label = "loopy:off" if reference == "live loopy:off" else "llama:none"
-        refs = single_stream_refs(summary, label)
+        refs = single_stream_rows(summary, label)
         rescore_prompt_parity(summary, label)
     rescore_batch_parity(summary, None if args.batch_parity_ref == "single" else refs)
     out_json = args.rescore.with_suffix(".rescored.json")
@@ -1450,8 +1459,8 @@ def main() -> int:
     # Extract live single-stream reference tokens (llama:none preferred, else loopy:off)
     # so batch slot parity works even when baseline_json is absent on remote hosts.
     live_single_refs = {
-        **single_stream_refs(main_res, "loopy:off"),
-        **single_stream_refs(main_res, "llama:none"),
+        **single_stream_rows(main_res, "loopy:off"),
+        **single_stream_rows(main_res, "llama:none"),
     }
 
     batch_results: list[dict[str, Any]] = []
