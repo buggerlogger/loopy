@@ -34,5 +34,8 @@ loopy-metal.workspace = true
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 loopy-cuda = { workspace = true, features = ["cuda"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
 [dev-dependencies]
 loopy-gguf = { path = "../loopy-gguf", features = ["test-utils"] }
