@@ -5570,7 +5570,7 @@ __global__ void qwen4_router_softmax_topk_kernel(
     __shared__ float smem_sel_w[32];
 
     const uint32_t t = blockIdx.x;
-    if (t >= n_tok || n_experts > 1024u || top_k > 32u) return;
+    if (t >= n_tok || n_experts == 0u || n_experts > 1024u || top_k > 32u || top_k > n_experts) return;
 
     const float* row = logits + static_cast<size_t>(t) * n_experts;
 
@@ -5590,7 +5590,7 @@ __global__ void qwen4_router_softmax_topk_kernel(
     sum_e = block_reduce_sum(sum_e, smem_warp);
     const float inv_sum = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
     for (uint32_t e = threadIdx.x; e < n_experts; e += blockDim.x) {
-        smem_p[e] *= inv_sum;
+        smem_p[e] = loopy_router_prob(smem_p[e], inv_sum);
     }
     __syncthreads();
 

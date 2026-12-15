@@ -817,6 +817,107 @@ fn test_cuda_gdn_prefill_recurrence_matches_1tok() {
     }
 }
 
+#[test]
+fn test_cuda_router_handles_nonfinite_scores_and_rejects_bad_shapes() {
+    use loopy_cuda::{CudaDevice, CudaKernels, CudaStream};
+
+    let device = CudaDevice::new(0).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = CudaKernels::new();
+    let neg = f32::NEG_INFINITY;
+    let rows = [
+        [f32::NAN; 4],
+        [neg; 4],
+        [0., f32::INFINITY, 2., 1.],
+        [0., 1., f32::NAN, 1.],
+        [neg, 2., neg, 2.],
+    ];
+    let logits = device.alloc_f32_init(&rows.concat(), None).unwrap();
+    let count = rows.len() * 2;
+    let ids = device.alloc_uninit(count * 4, None).unwrap();
+    let weights = device.alloc_uninit(count * 4, None).unwrap();
+    let run = |n_tok, n_experts, top_k| {
+        kernels.qwen4_router_softmax_topk(
+            &stream,
+            logits.dev_ptr(),
+            n_tok,
+            n_experts,
+            top_k,
+            ids.dev_ptr(),
+            weights.dev_ptr(),
+        )
+    };
+    for (n_experts, top_k) in [(0, 1), (1025, 1), (4, 0), (4, 5), (64, 33)] {
+        assert!(run(0, n_experts, top_k).is_err());
+    }
+    run(rows.len() as u32, 4, 2).unwrap();
+    let selected = ids.read_u32(&stream, count).unwrap();
+    assert_eq!(selected, [0, 1, 0, 1, 0, 1, 0, 1, 1, 3]);
+    assert_eq!(
+        weights.read_f32(&stream, count).unwrap(),
+        [0., 0., 0., 0., 0., 0., 0., 0., 0.5, 0.5]
+    );
+}
+
+#[test]
+fn test_cuda_fused_router_never_indexes_with_an_invalid_expert() {
+    use loopy_cuda::{CudaDevice, CudaKernels, CudaStream};
+
+    let device = CudaDevice::new(0).unwrap();
+    let stream = CudaStream::new().unwrap();
+    let kernels = CudaKernels::new();
+    let done = device.alloc_zeroed(16, None).unwrap();
+    let d = 512;
+    let k = 3;
+    // Cover both sides of the one-entry-per-thread cutoff and the two-row specialization.
+    for n in [128, 257] {
+        let w = device.alloc_f32_init(&vec![1.; n * d], None).unwrap();
+        for t in [1, 2, 4] {
+            let x = device.alloc_f32_init(&vec![f32::NAN; t * d], None).unwrap();
+            let logits = device.alloc_uninit(t * n * 4, None).unwrap();
+            let ids = device.alloc_uninit(t * k * 4, None).unwrap();
+            let weights = device.alloc_uninit(t * k * 4, None).unwrap();
+            let ran = if t == 1 {
+                kernels.qwen4_router_gemv_topk_f32(
+                    &stream,
+                    w.dev_ptr(),
+                    n as u32,
+                    d as u32,
+                    x.dev_ptr(),
+                    logits.dev_ptr(),
+                    k as u32,
+                    ids.dev_ptr(),
+                    weights.dev_ptr(),
+                    done.dev_ptr(),
+                )
+            } else {
+                kernels.qwen4_router_gemv_topk_f32_ntok(
+                    &stream,
+                    w.dev_ptr(),
+                    n as u32,
+                    d as u32,
+                    x.dev_ptr(),
+                    t as u32,
+                    logits.dev_ptr(),
+                    k as u32,
+                    ids.dev_ptr(),
+                    weights.dev_ptr(),
+                    done.dev_ptr(),
+                )
+            }
+            .unwrap();
+            assert!(ran, "n={n} t={t}");
+            let selected = ids.read_u32(&stream, t * k).unwrap();
+            assert_eq!(selected, [0, 1, 2].repeat(t), "n={n} t={t}");
+            assert_eq!(
+                weights.read_f32(&stream, t * k).unwrap(),
+                vec![0.; t * k],
+                "n={n} t={t}"
+            );
+        }
+    }
+}
+
 /// The fused 1-token router (LOOPY_QWEN4_FUSE_ROUTER) must give the same logits, expert ids and
 /// expert weights as the F32 GEMV + softmax top-k pair it replaces.
 #[test]
