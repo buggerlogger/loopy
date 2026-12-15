@@ -4,6 +4,14 @@ use loopy_cuda::{CudaDevice, CudaStream, GraphCapture, PinnedHostBuffer};
 
 #[test]
 fn pinned_storage_starts_initialized_and_validates_the_entire_range() {
+    for len in [0, 1, 4, 15, 16] {
+        let mut pinned = PinnedHostBuffer::alloc(len).unwrap();
+        assert_eq!(pinned.len(), len);
+        assert_eq!(pinned.is_empty(), len == 0);
+        assert_eq!(pinned.as_slice(), vec![0; len]);
+        assert!(pinned.write_pod(&vec![0u8; len + 1]).is_err());
+        assert!(pinned.read_pod_vec::<u8>(len + 1).is_err());
+    }
     let mut pinned = PinnedHostBuffer::alloc(17).unwrap();
     assert!(pinned.as_slice().iter().all(|&b| b == 0));
     assert_eq!(pinned.write_pod(&[1u64, 2]).unwrap(), 16);

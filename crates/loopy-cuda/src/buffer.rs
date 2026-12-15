@@ -26,12 +26,12 @@ impl PinnedHostBuffer {
         let mut ptr = 0u64;
         ffi::check_cuda(unsafe { ffi::loopy_cuda_malloc_host(alloc_bytes as u64, &mut ptr) })?;
         // cudaMallocHost returns uninitialized memory. Initialize even the
-        // padding before any safe API can expose it as a byte slice.
+        // padding, but expose only the requested logical length.
         unsafe { std::ptr::write_bytes(ptr as *mut u8, 0, alloc_bytes) };
         Ok(Self {
             pending: Mutex::default(),
             ptr,
-            len: alloc_bytes,
+            len: bytes,
         })
     }
 
