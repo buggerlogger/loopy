@@ -199,6 +199,57 @@ fn test_cuda_synthetic_qwen4_cpu_ref_parity_and_spec_modes() {
 }
 
 #[test]
+fn test_cuda_synthetic_qwen4_long_prefill_and_drafting() {
+    // At 512 tokens, the default chunk reaches the prefetching MMQ expert kernels.
+    // Small chunks use the independent decode path and catch stale shared tiles.
+    let spec = MiniQwen4Spec::default();
+    let gguf = Arc::new(GgufFile::from_bytes(build_mini_qwen4_gguf(&spec)).unwrap());
+    let device = Device::system_default().unwrap();
+    let weights = Arc::new(Qwen4Weights::load_from_gguf_file(device, gguf).unwrap());
+    let prompt: Vec<u32> = (0..512)
+        .map(|i| ((i * 7 + 3) % (spec.vocab_size - 8)) as u32)
+        .collect();
+    let reference = {
+        let config = EngineConfig {
+            default_chunk_size: 16,
+            ..Default::default()
+        };
+        let mut engine = CudaQwen4Engine::new(Arc::clone(&weights), config).unwrap();
+        engine
+            .prefill_with_mtp(&prompt, SamplingMode::Logits, true)
+            .unwrap()
+    };
+    let mut engine = CudaQwen4Engine::new(weights, EngineConfig::default()).unwrap();
+    let fast = engine
+        .prefill_with_mtp(&prompt, SamplingMode::Logits, true)
+        .unwrap();
+    let expected = reference.logits.unwrap();
+    let actual = fast.logits.unwrap();
+    assert_eq!(actual.len(), spec.vocab_size);
+    assert!(expected.iter().chain(&actual).all(|v| v.is_finite()));
+    assert_eq!(fast.next_token_id, reference.next_token_id);
+    let diff = max_abs_diff(&expected, &actual);
+    assert!(diff < 0.01, "long prefill max logit error={diff}");
+
+    let mut generate = |spec_mode| {
+        let config = GenerateConfig {
+            max_tokens: 16,
+            spec_mode,
+            auto_mtp_draft_len: 3,
+            ..Default::default()
+        };
+        engine
+            .generate_with_callback(&prompt, &config, |_| true)
+            .unwrap()
+    };
+    let greedy = generate(SpecMode::Off);
+    let drafted = generate(SpecMode::Mtp { draft_len: 3 });
+    assert!(drafted.spec_stats.drafted > 0);
+    assert_eq!(greedy.token_ids.len(), 16);
+    assert_eq!(drafted.token_ids, greedy.token_ids);
+}
+
+#[test]
 fn test_cuda_synthetic_qwen4_wide_verify_ntok_and_rollback() {
     // Wide synthetic model with `hc_dim = 4096` (`4 * 4096 = 16384 > QWEN4_SMEM_MAX_FLOATS`)
     // and `ssm_state_size = 128` (`qwen4_gdn_recurrence_k128_kernel`) to catch tail-tile SMEM
