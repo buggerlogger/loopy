@@ -1,6 +1,7 @@
 //! Built-in model registry, cache resolution, `loopy pull`, and `loopy models`.
 
-use std::io::{Read, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -335,10 +336,11 @@ fn normalize_sha256_hex(raw: &str) -> anyhow::Result<String> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
-fn compute_file_sha256(path: &Path) -> anyhow::Result<String> {
-    let mut file = std::fs::File::open(path)?;
+fn compute_file_sha256(mut file: File) -> anyhow::Result<String> {
+    file.rewind()?;
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
     let mut hasher = Sha256::new();
-    std::io::copy(&mut file, &mut hasher)?;
+    std::io::copy(&mut reader, &mut hasher)?;
     Ok(format!("{:x}", hasher.finalize()))
 }
 
@@ -401,7 +403,9 @@ fn verify_model_file(
     expected_sha256: Option<&str>,
     no_verify: bool,
 ) -> anyhow::Result<u64> {
-    let meta = std::fs::metadata(path)?;
+    // Inspect the same open file throughout, even if a concurrent pull publishes a new one.
+    let mut file = File::open(path)?;
+    let meta = file.metadata()?;
     anyhow::ensure!(meta.is_file() && meta.len() > 0, "Model file is empty or not a regular file");
     if let Some(expected) = resolved.expected_bytes {
         anyhow::ensure!(
@@ -413,7 +417,7 @@ fn verify_model_file(
     }
     if resolved.canonical_name.is_some() || resolved.filename.to_ascii_lowercase().ends_with(".gguf") {
         let mut magic = [0u8; 4];
-        std::fs::File::open(path)?.read_exact(&mut magic).context("Missing GGUF magic bytes")?;
+        file.read_exact(&mut magic).context("Missing GGUF magic bytes")?;
         anyhow::ensure!(&magic == b"GGUF", "Missing GGUF magic bytes in {}", resolved.filename);
     }
     if let Some(expected) = expected_sha256 {
@@ -421,7 +425,7 @@ fn verify_model_file(
             eprintln!("Warning: skipping SHA-256 verification for {} (--no-verify)", resolved.filename);
         } else {
             eprintln!("Verifying SHA-256...");
-            let actual = compute_file_sha256(path)?;
+            let actual = compute_file_sha256(file)?;
             anyhow::ensure!(
                 actual == expected,
                 "SHA-256 mismatch for {}: expected {expected}, got {actual}",
@@ -430,6 +434,28 @@ fn verify_model_file(
         }
     }
     Ok(meta.len())
+}
+
+// Keep a stable lock file beside the resumable download. The OS releases
+// the lock on exit. Unlinking the file could allow two independent locks.
+fn lock_download(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(false).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: file owns this descriptor throughout the call.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(file)
 }
 
 pub fn execute_pull(args: PullArgs) -> anyhow::Result<()> {
@@ -461,7 +487,7 @@ pub fn execute_pull(args: PullArgs) -> anyhow::Result<()> {
         return Ok(());
     }
 
-    if dest_path.exists() && !args.force {
+    let use_cached = || -> anyhow::Result<()> {
         let size = verify_model_file(&dest_path, &resolved, expected_sha256.as_deref(), args.no_verify)
             .map_err(|err| anyhow::anyhow!(
                 "Cached model {} failed validation. {err:#}. Use --force to re-download.",
@@ -472,14 +498,29 @@ pub fn execute_pull(args: PullArgs) -> anyhow::Result<()> {
             dest_path.display(),
             format_bytes(size)
         );
-        return Ok(());
+        Ok(())
+    };
+    if !args.force && dest_path.try_exists()? {
+        return use_cached();
     }
 
     std::fs::create_dir_all(&dest_dir)
         .with_context(|| format!("failed to create models dir {}", dest_dir.display()))?;
 
-    if args.force && part_path.exists() {
-        let _ = std::fs::remove_file(&part_path);
+    let lock_path = dest_dir.join(format!(".{}.part.lock", resolved.filename));
+    let _lock = lock_download(&lock_path).with_context(|| {
+        format!(
+            "Cannot lock {} for download. Another pull may be in progress or the directory may be read-only.",
+            dest_path.display()
+        )
+    })?;
+    // Another writer may have finished between the first check and the lock.
+    if !args.force && dest_path.try_exists()? {
+        return use_cached();
+    }
+    if args.force && part_path.try_exists()? {
+        std::fs::remove_file(&part_path)
+            .with_context(|| format!("Cannot restart partial download {}", part_path.display()))?;
     }
 
     eprintln!("Downloading {}", resolved.url);
@@ -893,6 +934,39 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_pulls_cannot_reset_an_active_partial_download() {
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("loopy_pull_lock_{uniq}"));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join(".test.gguf.part.lock");
+        let partial = dir.join("test.gguf.part");
+        let active = lock_download(&path).unwrap();
+        std::fs::write(&partial, b"GGUF in progress").unwrap();
+        for force in [false, true] {
+            let err = execute_pull(PullArgs {
+                source: "https://example.invalid/test.gguf".into(),
+                dir: Some(dir.clone()),
+                filename: None,
+                force,
+                dry_run: false,
+                sha256: None,
+                no_verify: false,
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("Cannot lock"), "{err}");
+            assert_eq!(std::fs::read(&partial).unwrap(), b"GGUF in progress");
+        }
+        drop(active);
+        drop(lock_download(&path).unwrap());
+        std::fs::remove_file(partial).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn sha256_matches_nist_vectors_and_file_hasher() {
         let hash_bytes = |data: &[u8]| {
             let mut h = Sha256::new();
@@ -928,7 +1002,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("loopy_sha256_test_{uniq}.bin"));
         std::fs::write(&path, b"abc").unwrap();
         assert_eq!(
-            compute_file_sha256(&path).unwrap(),
+            compute_file_sha256(File::open(&path).unwrap()).unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         let _ = std::fs::remove_file(&path);
