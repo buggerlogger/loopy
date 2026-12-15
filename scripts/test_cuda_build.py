@@ -29,7 +29,13 @@ fn main() {
         let msvc = env::var("CARGO_CFG_TARGET_ENV").unwrap() == "msvc";
         assert_eq!(a.iter().any(|arg| arg == "/MD"), msvc);
         assert_eq!(a.iter().any(|arg| arg == "-fPIC"), !msvc);
+        let threads = a.iter().position(|v| v == "--threads").unwrap();
+        assert_eq!(a[threads + 1], env::var("TEST_THREADS").unwrap());
+        // All fake builds use cargo -j 1. Competing compilers would collide.
+        let lock = Path::new(dst).with_file_name("active-compiler");
+        fs::File::create_new(&lock).unwrap();
         fs::write(dst, env::var("TEST_OUTPUT").unwrap()).unwrap();
+        fs::remove_file(lock).unwrap();
         if env::var_os("FAIL_NVCC").is_some()
             && Path::new(dst).ends_with(if msvc { "attention.cu.tmp.obj" } else { "attention.cu.tmp.o" }) {
             std::process::exit(1);
@@ -49,7 +55,14 @@ class CudaBuildTest(unittest.TestCase):
     def check_archive(self, target_env):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
-            src = ROOT / "crates/loopy-cuda"
+            # Source timestamps must stay fixed even if the checkout changes
+            # during the simulated builds.
+            original = ROOT / "crates/loopy-cuda"
+            src = work / "source"
+            (src / "kernels").mkdir(parents=True)
+            shutil.copyfile(original / "build.rs", src / "build.rs")
+            for source in (original / "kernels").glob("*.cu"):
+                (src / "kernels" / source.name).touch()
             build = work / ("build" + SUFFIX)
             subprocess.run(["rustc", "--edition=2021", src / "build.rs", "-o", build], check=True)
             tools = work / "tools.rs"
@@ -65,15 +78,18 @@ class CudaBuildTest(unittest.TestCase):
             archive = work / ("loopy_cuda_kernels.lib" if msvc else "libloopy_cuda_kernels.a")
             attention = work / ("attention.cu.obj" if msvc else "attention.cu.o")
 
-            def run(tool, version, output, **extra):
+            def run(tool, version, output, threads="", missing=False, **extra):
                 env = dict(os.environ, PATH=str(work) + os.pathsep + os.environ["PATH"],
                            CARGO_CFG_TARGET_ENV=target_env,
                            CUDA_HOME=str(work / tool), CARGO_MANIFEST_DIR=str(src),
                            OUT_DIR=str(work), CARGO_FEATURE_CUDA="1", LOOPY_CUDA_ARCH="89",
-                           TEST_VERSION=version, TEST_OUTPUT=output, **extra)
+                           NUM_JOBS="1", LOOPY_NVCC_THREADS=threads,
+                           TEST_THREADS=threads or "1", TEST_VERSION=version, TEST_OUTPUT=output, **extra)
                 result = subprocess.run([build], env=env, capture_output=True, text=True)
-                self.assertEqual(result.returncode == 0, not extra, result.stderr)
-                if not extra:
+                self.assertEqual(result.returncode == 0, not (extra or missing), result.stderr)
+                if missing:
+                    self.assertIn("cannot read", result.stderr)
+                if not (extra or missing):
                     self.assertEqual("dylib=stdc++" in result.stdout, not msvc)
                 return archive.read_text(encoding="utf-8")
 
@@ -82,7 +98,7 @@ class CudaBuildTest(unittest.TestCase):
             self.assertGreater(n, 1)
             self.assertEqual(initial, "1" * n)
             self.assertEqual(run("first", "A", "2"), initial)  # cache hit
-            self.assertEqual(run("second", "A", "3"), "3" * n)
+            self.assertEqual(run("second", "A", "3", threads="2"), "3" * n)
             self.assertEqual(run("second", "B", "4"), "4" * n)
             old = time.time() - 100
             os.utime(archive, (old, old))
@@ -95,6 +111,25 @@ class CudaBuildTest(unittest.TestCase):
             run("second", "B", "8", FAIL_NVCC="1")
             self.assertEqual(attention.read_bytes(), b"7")
             self.assertEqual(run("first", "A", "9"), "9" * n)
+            # Restore timestamps to simulate copying an older source tree.
+            source = src / "kernels" / "attention.cu"
+            source.write_text("updated", encoding="utf-8")
+            os.utime(source, (old, old))
+            updated = run("first", "A", "a")
+            self.assertEqual(updated.count("a"), 1)
+            self.assertEqual(attention.read_bytes(), b"a")
+            header = src / "kernels" / "common.cuh"
+            header.touch()
+            os.utime(header, (old, old))
+            self.assertEqual(run("first", "A", "b"), "b" * n)
+            header.rename(header.with_suffix(".removed"))
+            self.assertEqual(run("first", "A", "c"), "c" * n)
+            attention.write_bytes(b"")
+            self.assertEqual(run("first", "A", "d").count("d"), 1)
+            archive.write_bytes(b"")
+            self.assertEqual(run("first", "A", "e").count("d"), 1)
+            source.rename(source.with_suffix(".missing"))
+            self.assertEqual(run("first", "A", "f", missing=True).count("d"), 1)
 
 
 if __name__ == "__main__":

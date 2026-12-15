@@ -1,9 +1,9 @@
 use std::env;
 use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::SystemTime;
 
 fn find_nvcc() -> PathBuf {
     let binary = format!("nvcc{}", env::consts::EXE_SUFFIX);
@@ -101,6 +101,15 @@ fn gencode_flags(version: &str) -> Vec<String> {
     }
 }
 
+// Timestamps alone cannot detect a restored source file or a deleted header.
+// Keep one deterministic fingerprint per translation unit in the build stamp.
+fn hash_input(state: &mut DefaultHasher, path: &Path) {
+    path.file_name().hash(state);
+    fs::read(path)
+        .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()))
+        .hash(state);
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=kernels/");
     println!("cargo:rerun-if-env-changed=LOOPY_CUDA_ARCH");
@@ -120,13 +129,18 @@ fn main() {
     let kernels_dir = manifest_dir.join("kernels");
     let msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
     let obj_ext = if msvc { "obj" } else { "o" };
-    for var in ["PATH", "NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS", "NVCC_CCBIN"] {
+    for var in [
+        "PATH",
+        "NVCC_PREPEND_FLAGS",
+        "NVCC_APPEND_FLAGS",
+        "NVCC_CCBIN",
+    ] {
         println!("cargo:rerun-if-env-changed={var}");
     }
     let nvcc = find_nvcc();
-    let resolved = nvcc.canonicalize().unwrap_or_else(|e| {
-        panic!("cannot locate nvcc ({}): {e}", nvcc.display())
-    });
+    let resolved = nvcc
+        .canonicalize()
+        .unwrap_or_else(|e| panic!("cannot locate nvcc ({}): {e}", nvcc.display()));
     println!("cargo:rerun-if-changed={}", nvcc.display());
     let version = Command::new(&nvcc)
         .arg("--version")
@@ -164,50 +178,53 @@ fn main() {
         .filter(|v| !v.is_empty());
 
     let env_flags = ["NVCC_PREPEND_FLAGS", "NVCC_APPEND_FLAGS", "NVCC_CCBIN"].map(env::var_os);
-    let flags_sig = format!(
-        "nvcc={nvcc:?};resolved={resolved:?};version={version:?};env={env_flags:?};\n\
-         gencodes={};ink2_fmad={ink2_fmad};ink2_trig_rt={ink2_trig_rt}",
-        gencodes.join(",")
-    );
+    let mut shared = DefaultHasher::new();
+    (
+        &nvcc,
+        &resolved,
+        &version,
+        &env_flags,
+        &gencodes,
+        ink2_fmad,
+        ink2_trig_rt,
+    )
+        .hash(&mut shared);
+    hash_input(&mut shared, &manifest_dir.join("build.rs"));
+    let mut headers: Vec<_> = fs::read_dir(&kernels_dir)
+        .expect("cannot list CUDA kernel sources")
+        .map(|entry| entry.expect("cannot inspect CUDA header").path())
+        .filter(|path| {
+            matches!(
+                path.extension().and_then(|ext| ext.to_str()),
+                Some("h" | "cuh")
+            )
+        })
+        .collect();
+    headers.sort_unstable();
+    for header in headers {
+        hash_input(&mut shared, &header);
+    }
+    fs::metadata(&nvcc)
+        .and_then(|md| md.modified())
+        .ok()
+        .hash(&mut shared);
     let flags_stamp = out_dir.join(".nvcc_flags.stamp");
-    let prev_flags = fs::read_to_string(&flags_stamp).ok();
-    let flags_changed = prev_flags.as_deref() != Some(flags_sig.as_str());
-
-    let max_dep_mtime = |dir: &Path| -> SystemTime {
-        let mut newest = SystemTime::UNIX_EPOCH;
-        if let Ok(entries) = fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
-                    if matches!(ext, "h" | "cuh") {
-                        if let Ok(m) = fs::metadata(&p).and_then(|md| md.modified()) {
-                            newest = newest.max(m);
-                        }
-                    }
-                }
-            }
-        }
-        if let Ok(m) = fs::metadata(manifest_dir.join("build.rs")).and_then(|md| md.modified()) {
-            newest = newest.max(m);
-        }
-        if let Ok(m) = fs::metadata(&nvcc).and_then(|md| md.modified()) {
-            newest = newest.max(m);
-        }
-        newest
-    };
-    let shared_mtime = max_dep_mtime(&kernels_dir);
+    let previous = fs::read_to_string(&flags_stamp).unwrap_or_default();
+    let mut flags_sig = String::new();
 
     let mut objs = Vec::with_capacity(cu_files.len());
     let mut stale: Vec<(&str, PathBuf, PathBuf)> = Vec::new();
     for &file in &cu_files {
         let src = kernels_dir.join(file);
         let obj = out_dir.join(format!("{file}.{obj_ext}"));
-        let src_mtime = fs::metadata(&src)
-            .and_then(|md| md.modified())
-            .unwrap_or(SystemTime::UNIX_EPOCH);
-        let obj_mtime = fs::metadata(&obj).and_then(|md| md.modified()).ok();
-        let up_to_date = obj_mtime.is_some_and(|om| om > src_mtime && om > shared_mtime);
-        if flags_changed || !up_to_date {
+        let mut unit = shared.clone();
+        hash_input(&mut unit, &src);
+        let fingerprint = format!("{file} {:016x}", unit.finish());
+        flags_sig.push_str(&fingerprint);
+        flags_sig.push('\n');
+        let up_to_date = previous.lines().any(|line| line == fingerprint)
+            && fs::metadata(&obj).is_ok_and(|meta| meta.len() > 0);
+        if !up_to_date {
             stale.push((file, src, obj.clone()));
         }
         objs.push(obj);
@@ -225,14 +242,18 @@ fn main() {
         if flags_stamp.exists() {
             fs::remove_file(&flags_stamp).expect("failed to invalidate nvcc flags stamp");
         }
+        // nvcc also parallelizes a single translation unit. Respect cargo -j
+        // across both levels so a small job limit works on low-memory hosts.
+        let jobs = env::var("NUM_JOBS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(8);
+        let workers = stale.len().min(4).min(jobs);
         let nvcc_threads = nvcc_threads_env.unwrap_or_else(|| {
-            if stale.len() <= 2 {
-                "4".to_string()
-            } else {
-                "2".to_string()
-            }
+            let per_file = if stale.len() <= 2 { 4 } else { 2 };
+            per_file.min(jobs / workers).to_string()
         });
-        let workers = stale.len().min(4);
         let next_idx = AtomicUsize::new(0);
         std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(workers);
@@ -269,9 +290,9 @@ fn main() {
                         }
                         let tmp = obj.with_extension(format!("tmp.{obj_ext}"));
                         cmd.arg(src).arg("-o").arg(&tmp);
-                        let status = cmd
-                            .status()
-                            .unwrap_or_else(|e| panic!("failed to spawn nvcc ({}): {e}", nvcc.display()));
+                        let status = cmd.status().unwrap_or_else(|e| {
+                            panic!("failed to spawn nvcc ({}): {e}", nvcc.display())
+                        });
                         assert!(
                             status.success(),
                             "nvcc failed compiling {} with status {status}",
@@ -287,10 +308,15 @@ fn main() {
         });
     }
 
-    let archive_mtime = fs::metadata(&archive).and_then(|m| m.modified()).ok();
+    let archive_mtime = fs::metadata(&archive)
+        .ok()
+        .filter(|m| m.len() > 0)
+        .and_then(|m| m.modified().ok());
     let archive_stale = archive_mtime.is_none_or(|mtime| {
         objs.iter().any(|obj| {
-            fs::metadata(obj).and_then(|m| m.modified()).map_or(true, |time| time > mtime)
+            fs::metadata(obj)
+                .and_then(|m| m.modified())
+                .map_or(true, |time| time > mtime)
         })
     });
     if any_rebuilt || archive_stale {
@@ -307,7 +333,9 @@ fn main() {
         for obj in &objs {
             ar_cmd.arg(obj);
         }
-        let ar_status = ar_cmd.status().expect("failed to invoke CUDA object archiver");
+        let ar_status = ar_cmd
+            .status()
+            .expect("failed to invoke CUDA object archiver");
         assert!(ar_status.success(), "failed archiving CUDA objects");
         fs::rename(tmp, &archive).expect("failed to publish CUDA archive");
     }
@@ -335,7 +363,10 @@ fn main() {
             }
         }
     }
-    for sys_lib in ["/usr/local/cuda/lib64", "/usr/local/cuda/targets/x86_64-linux/lib"] {
+    for sys_lib in [
+        "/usr/local/cuda/lib64",
+        "/usr/local/cuda/targets/x86_64-linux/lib",
+    ] {
         if Path::new(sys_lib).exists() {
             println!("cargo:rustc-link-search=native={sys_lib}");
         }
