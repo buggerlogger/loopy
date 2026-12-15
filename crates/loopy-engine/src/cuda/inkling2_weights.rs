@@ -18,6 +18,7 @@
 //! `.scale` tensors multiply a matmul result. They become one f32 per output row. `.input_scale`
 //! tensors cancel out in exact arithmetic and are ignored, like in the CPU reference.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -155,6 +156,7 @@ struct Uploader<'a> {
     gguf: &'a GgufFile,
     owned: Vec<Arc<CudaBuffer>>,
     bytes: u64,
+    tensor_bytes: HashMap<String, usize>,
     stager: Ink2Stager,
     /// Device scratch for raw GGML blocks before a repack. Reused, grown on demand.
     raw_tmp: Option<Arc<CudaBuffer>>,
@@ -170,6 +172,7 @@ impl<'a> Uploader<'a> {
             gguf,
             owned: Vec::new(),
             bytes: 0,
+            tensor_bytes: HashMap::new(),
             stager: Ink2Stager::new(64 << 20)?,
             raw_tmp: None,
             bf16: bf16_storage_enabled(),
@@ -233,6 +236,8 @@ impl<'a> Uploader<'a> {
         // A few bytes of slack keep the widest vector load of the last row inside the buffer.
         let buf = self.device.alloc_uninit(bytes.max(16) + 64, Some(label))?;
         self.bytes += buf.len() as u64;
+        // Count quant and scale planes together, without scratch or alignment slack.
+        *self.tensor_bytes.entry(label.to_owned()).or_default() += bytes;
         self.owned.push(Arc::clone(&buf));
         Ok(buf)
     }
@@ -328,8 +333,7 @@ impl<'a> Uploader<'a> {
     }
 
     /// Matmul weight with GGML shape `[cols, rows_per, n_stack]` (`n_stack` = 1 for plain 2D).
-    /// Returns the matrix with `n_rows = rows_per * n_stack`, optional row scale excluded, and
-    /// `was_q8_repacked` indicating a `Q8_0 -> NVFP4` conversion took place.
+    /// Returns all stacked rows, excluding the optional row scale.
     fn mat_raw_with_repack(
         &mut self,
         base: &str,
@@ -338,7 +342,7 @@ impl<'a> Uploader<'a> {
         n_stack: usize,
         allow_bf16: bool,
         repack_q8_to_nvfp4: bool,
-    ) -> Result<(Ink2Mat, bool)> {
+    ) -> Result<Ink2Mat> {
         let name = format!("{base}.weight");
         let info = self.gguf.require_tensor(&name)?;
         let rows = rows_per * n_stack;
@@ -359,7 +363,6 @@ impl<'a> Uploader<'a> {
             n_cols: cols as u32,
             ..Ink2Mat::default()
         };
-        let mut q8_repacked = false;
         match info.ggml_type {
             GgmlType::Q8_0 => {
                 if cols % 32 != 0 {
@@ -378,7 +381,6 @@ impl<'a> Uploader<'a> {
                     mat.fmt = INK2_FMT_NVFP4;
                     mat.qs = qs.dev_ptr();
                     mat.scales = scales.dev_ptr();
-                    q8_repacked = true;
                 } else {
                     let qs = self.alloc(n_blocks * 32, &name)?;
                     let scales = self.alloc(n_blocks * 2, &name)?;
@@ -461,7 +463,6 @@ impl<'a> Uploader<'a> {
                         mat.fmt = INK2_FMT_NVFP4;
                         mat.qs = qs.dev_ptr();
                         mat.scales = scales.dev_ptr();
-                        q8_repacked = true;
                     } else {
                         let n_blocks = cols * rows / 32;
                         let qs = self.alloc(n_blocks * 32, &name)?;
@@ -484,25 +485,25 @@ impl<'a> Uploader<'a> {
                 ));
             }
         }
-        Ok((mat, q8_repacked))
+        Ok(mat)
     }
 
     fn mat_raw(&mut self, base: &str, cols: usize, rows_per: usize, n_stack: usize, allow_bf16: bool) -> Result<Ink2Mat> {
-        Ok(self.mat_raw_with_repack(base, cols, rows_per, n_stack, allow_bf16, false)?.0)
+        self.mat_raw_with_repack(base, cols, rows_per, n_stack, allow_bf16, false)
     }
 
     /// 2D matmul weight `[cols, rows]` with an optional scalar or per-row `.scale`.
     fn mat(&mut self, base: &str, cols: usize, rows: usize) -> Result<Ink2Mat> {
-        Ok(self.mat_opt_repack(base, cols, rows, true, false)?.0)
+        self.mat_opt_repack(base, cols, rows, true, false)
     }
 
-    fn mat_repack(&mut self, base: &str, cols: usize, rows: usize, repack_q8_to_nvfp4: bool) -> Result<(Ink2Mat, bool)> {
+    fn mat_repack(&mut self, base: &str, cols: usize, rows: usize, repack_q8_to_nvfp4: bool) -> Result<Ink2Mat> {
         self.mat_opt_repack(base, cols, rows, true, repack_q8_to_nvfp4)
     }
 
     /// Same as `mat`, with BF16 storage when the float weights are exact in BF16.
     fn mat_opt(&mut self, base: &str, cols: usize, rows: usize, allow_bf16: bool) -> Result<Ink2Mat> {
-        Ok(self.mat_opt_repack(base, cols, rows, allow_bf16, false)?.0)
+        self.mat_opt_repack(base, cols, rows, allow_bf16, false)
     }
 
     fn mat_opt_repack(
@@ -512,8 +513,8 @@ impl<'a> Uploader<'a> {
         rows: usize,
         allow_bf16: bool,
         repack_q8_to_nvfp4: bool,
-    ) -> Result<(Ink2Mat, bool)> {
-        let (mut m, repacked) = self.mat_raw_with_repack(base, cols, rows, 1, allow_bf16, repack_q8_to_nvfp4)?;
+    ) -> Result<Ink2Mat> {
+        let mut m = self.mat_raw_with_repack(base, cols, rows, 1, allow_bf16, repack_q8_to_nvfp4)?;
         m.row_scale = self.row_scale(base, |_, v| {
             if v.len() == 1 {
                 Ok(vec![v[0]; rows])
@@ -523,7 +524,7 @@ impl<'a> Uploader<'a> {
                 Err(format!("[1] or [{rows}]"))
             }
         })?;
-        Ok((m, repacked))
+        Ok(m)
     }
 
     /// Expert stack `[cols, rows, n_exp]` with a scalar, per-expert or `[rows, n_exp]` `.scale`.
@@ -534,8 +535,8 @@ impl<'a> Uploader<'a> {
         rows: usize,
         n_exp: usize,
         repack_q8_to_nvfp4: bool,
-    ) -> Result<(Ink2Mat, bool)> {
-        let (mut m, repacked) = self.mat_raw_with_repack(base, cols, rows, n_exp, true, repack_q8_to_nvfp4)?;
+    ) -> Result<Ink2Mat> {
+        let mut m = self.mat_raw_with_repack(base, cols, rows, n_exp, true, repack_q8_to_nvfp4)?;
         m.row_scale = self.row_scale(base, |info, v| {
             if v.len() == 1 {
                 Ok(vec![v[0]; rows * n_exp])
@@ -547,7 +548,7 @@ impl<'a> Uploader<'a> {
                 Err(format!("[1], [{n_exp}] or [{rows}, {n_exp}]"))
             }
         })?;
-        Ok((m, repacked))
+        Ok(m)
     }
 }
 
@@ -590,14 +591,8 @@ impl Inkling2Weights {
                 "inkling2: Hadamard-folded weights (prism.hadamard.*) are not supported".into(),
             ));
         }
-        let mut param_stats = config.estimate_params(&gguf);
         let repack_attn_moe = matches!(repack_mode, Inkling2RepackMode::AttnCoda | Inkling2RepackMode::All);
         let repack_out = repack_mode == Inkling2RepackMode::All;
-        let mut visits_per_layer = vec![0usize; config.n_phys_layers];
-        for v in config.visit_schedule() {
-            visits_per_layer[v.phys] += 1;
-        }
-        let mut saved_active_bytes = 0usize;
 
         let d = config.hidden_size;
         let hd = config.head_dim;
@@ -619,16 +614,13 @@ impl Inkling2Weights {
             ));
         }
         let token_norm = up.vec("token_embd_norm.weight", d)?;
-        let (mut output, out_rep) = up.mat_repack("output", d, config.vocab_size, repack_out)?;
-        if out_rep {
-            saved_active_bytes += (d * config.vocab_size) / 2;
-        }
+        let mut output = up.mat_repack("output", d, config.vocab_size, repack_out)?;
         output.n_rows = config.vocab_size_unpadded as u32;
         let output_norm = up.vec("output_norm.weight", d)?;
         let output_res_query = up.vec("output_res_query.weight", d)?;
 
         let mut layers = Vec::with_capacity(config.n_phys_layers);
-        for (il, &visits) in visits_per_layer.iter().enumerate().take(config.n_phys_layers) {
+        for il in 0..config.n_phys_layers {
             let p = format!("blk.{il}");
             let is_swa = config.layer_is_swa[il];
             let rel_extent = config.layer_rel_extent(il);
@@ -637,25 +629,13 @@ impl Inkling2Weights {
                 rel_extent: rel_extent as u32,
                 ..Inkling2LayerWeights::default()
             };
-            let (wq, wq_rep) = up.mat_repack(&format!("{p}.attn_q"), d, q_dim, repack_attn_moe)?;
-            lw.wq = wq;
-            let (wk, wk_rep) = up.mat_repack(&format!("{p}.attn_k"), d, kv_dim, repack_attn_moe)?;
-            lw.wk = wk;
-            let (wv, wv_rep) = up.mat_repack(&format!("{p}.attn_v"), d, kv_dim, repack_attn_moe)?;
-            lw.wv = wv;
-            let (wo, wo_rep) = up.mat_repack(&format!("{p}.attn_output"), q_dim, d, repack_attn_moe)?;
-            lw.wo = wo;
-            let (gate, gate_rep) = up.mat_repack(&format!("{p}.attn_gate"), d, q_dim, repack_attn_moe)?;
-            lw.gate = gate;
+            lw.wq = up.mat_repack(&format!("{p}.attn_q"), d, q_dim, repack_attn_moe)?;
+            lw.wk = up.mat_repack(&format!("{p}.attn_k"), d, kv_dim, repack_attn_moe)?;
+            lw.wv = up.mat_repack(&format!("{p}.attn_v"), d, kv_dim, repack_attn_moe)?;
+            lw.wo = up.mat_repack(&format!("{p}.attn_output"), q_dim, d, repack_attn_moe)?;
+            lw.gate = up.mat_repack(&format!("{p}.attn_gate"), d, q_dim, repack_attn_moe)?;
             lw.sink = up.mat(&format!("{p}.attn_sink_proj"), d, nh)?;
-            let (rel, rel_rep) = up.mat_repack(&format!("{p}.attn_rel"), d, config.rel_proj_dim(), repack_attn_moe)?;
-            lw.rel = rel;
-            if wq_rep { saved_active_bytes += (d * q_dim / 2) * visits; }
-            if wk_rep { saved_active_bytes += (d * kv_dim / 2) * visits; }
-            if wv_rep { saved_active_bytes += (d * kv_dim / 2) * visits; }
-            if wo_rep { saved_active_bytes += (q_dim * d / 2) * visits; }
-            if gate_rep { saved_active_bytes += (d * q_dim / 2) * visits; }
-            if rel_rep { saved_active_bytes += (d * config.rel_proj_dim() / 2) * visits; }
+            lw.rel = up.mat_repack(&format!("{p}.attn_rel"), d, config.rel_proj_dim(), repack_attn_moe)?;
             lw.q_clip = up.vec(&format!("{p}.attn_q_clip.weight"), hd * nh)?;
             lw.rel_clip = up.vec(&format!("{p}.attn_rel_clip.weight"), config.rel_dim * nh)?;
             lw.rel_bias = up.vec(&format!("{p}.attn_rel_bias.weight"), config.rel_dim * rel_extent)?;
@@ -687,16 +667,8 @@ impl Inkling2Weights {
             if gguf.tensor(&bias_name).is_some() {
                 lw.sel_bias = up.vec(&bias_name, n_exp)?;
             }
-            let (gate_up, gu_rep) = up.expert_mat(&format!("{p}.ffn_gate_up_exps"), d, 2 * ff, n_exp, repack_attn_moe)?;
-            lw.gate_up = gate_up;
-            let (down, dn_rep) = up.expert_mat(&format!("{p}.ffn_down_exps"), ff, d, n_exp, repack_attn_moe)?;
-            lw.down = down;
-            if gu_rep {
-                saved_active_bytes += (d * (2 * ff) * config.n_experts_used / 2) * visits;
-            }
-            if dn_rep {
-                saved_active_bytes += (ff * d * config.n_experts_used / 2) * visits;
-            }
+            lw.gate_up = up.expert_mat(&format!("{p}.ffn_gate_up_exps"), d, 2 * ff, n_exp, repack_attn_moe)?;
+            lw.down = up.expert_mat(&format!("{p}.ffn_down_exps"), ff, d, n_exp, repack_attn_moe)?;
 
             if config.has_loop() && il >= config.loop_start && il < config.loop_end {
                 let mut lp = Inkling2LoopWeights {
@@ -722,7 +694,13 @@ impl Inkling2Weights {
         }
         up.finish()?;
         device.synchronize()?;
-        param_stats.active_bytes_per_token = param_stats.active_bytes_per_token.saturating_sub(saved_active_bytes);
+        let param_stats = config.estimate_params_with_storage(&gguf, |name| {
+            let bytes = up.tensor_bytes.get(name).copied().unwrap_or(0);
+            Some(match name {
+                "output.weight" | "output.scale" => bytes / config.vocab_size * config.vocab_size_unpadded,
+                _ => bytes,
+            })
+        });
 
         let vram_bytes = up.bytes;
         let owned = up.owned;
