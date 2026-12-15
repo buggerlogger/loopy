@@ -644,7 +644,7 @@ impl ChatRole {
 /// Maps the template's named effort levels to their numeric value.
 pub fn inkling2_effort_from_name(name: &str) -> Option<f32> {
     match name.trim() {
-        "none" => Some(0.0),
+        "off" | "none" => Some(0.0),
         "minimal" => Some(0.1),
         "low" => Some(0.2),
         "medium" => Some(0.7),

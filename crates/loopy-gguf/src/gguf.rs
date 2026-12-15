@@ -447,6 +447,11 @@ impl GgufFile {
         self.metadata.get(key)
     }
 
+    /// True if the GGUF declares a non-empty chat template.
+    pub fn has_chat_template(&self) -> bool {
+        self.get_str("tokenizer.chat_template").is_some_and(|s| !s.trim().is_empty())
+    }
+
     pub fn get_str(&self, key: &str) -> Option<&str> {
         self.metadata.get(key).and_then(GgufValue::as_str)
     }

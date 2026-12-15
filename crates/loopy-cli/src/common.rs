@@ -240,8 +240,24 @@ impl LoadedRuntime {
 
 /// Detects model architecture family from GGUF `general.architecture`.
 pub fn detect_model_arch(model_path: &Path) -> anyhow::Result<ModelArch> {
+    detect_prompt_arch(model_path, false)
+}
+
+pub fn check_chat_support(arch: ModelArch, has_template: bool) -> Result<(), &'static str> {
+    if arch == ModelArch::Inkling2 && !has_template {
+        return Err("This Inkling 2 model has no chat template. Use a raw prompt with --prompt or /v1/completions.");
+    }
+    Ok(())
+}
+
+/// Reject incompatible chat flags before allocating GPU weights.
+pub fn detect_prompt_arch(model_path: &Path, chat: bool) -> anyhow::Result<ModelArch> {
     let gguf = GgufFile::open(model_path)?;
-    Ok(detect_architecture(&gguf)?)
+    let arch = detect_architecture(&gguf)?;
+    if chat {
+        check_chat_support(arch, gguf.has_chat_template()).map_err(anyhow::Error::msg)?;
+    }
+    Ok(arch)
 }
 
 /// Formats chat messages according to the detected model architecture.

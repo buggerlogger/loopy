@@ -492,10 +492,7 @@ pub(crate) fn load_prompts_file(path: &Path) -> anyhow::Result<Vec<PromptEntry>>
 fn inkling2_has_chat_template(model_path: &Path) -> bool {
     loopy_gguf::GgufFile::open(model_path)
         .ok()
-        .is_some_and(|gguf| {
-            gguf.get_str("tokenizer.chat_template")
-                .is_some_and(|s| !s.trim().is_empty())
-        })
+        .is_some_and(|gguf| gguf.has_chat_template())
 }
 
 fn resolve_prompts_path(

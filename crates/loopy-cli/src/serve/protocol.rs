@@ -471,25 +471,36 @@ fn build_sampling(
 }
 
 fn format_for_arch(
-    arch: ModelArch,
+    state: &AppState,
     messages: &[RichChatMessage],
     opts: &OpenAiChatFormatOptions,
-) -> String {
-    match arch {
-        ModelArch::Qwen4 => format_qwen4_openai_chat(messages, opts),
-        ModelArch::Gemma4 => format_gemma4_openai_chat(messages, opts),
+    tool_choice: Option<&Value>,
+    effort_name: Option<&str>,
+) -> Result<String, &'static str> {
+    crate::common::check_chat_support(state.arch, state.tokenizer.has_chat_template())?;
+    match state.arch {
+        ModelArch::Qwen4 => Ok(format_qwen4_openai_chat(messages, opts)),
+        ModelArch::Gemma4 => Ok(format_gemma4_openai_chat(messages, opts)),
         ModelArch::Inkling2 => {
-            let simple: Vec<ChatMessage> = messages
-                .iter()
-                .map(|m| ChatMessage::new(m.role, m.content.clone()))
-                .collect();
-            let effort = match opts.reasoning_effort {
-                ReasoningEffort::Off => 0.0,
-                ReasoningEffort::Low => 0.3,
-                ReasoningEffort::High => 0.7,
-                ReasoningEffort::XHigh => 1.0,
-            };
-            format_inkling2_chat_with_effort(&simple, effort)
+            let wants_tool = tool_choice.is_some_and(|choice| {
+                let kind = choice.as_str().or_else(|| choice.get("type")?.as_str());
+                !matches!(kind, Some("none" | "auto"))
+            });
+            if wants_tool || !opts.tools.is_empty() || messages.iter().any(|m| {
+                m.role == ChatRole::Tool || !m.tool_calls.is_empty() || m.tool_call_id.is_some()
+            }) {
+                return Err("Inkling 2 chat does not support tools or tool-call history.");
+            }
+            let mut simple = Vec::with_capacity(messages.len() + 1);
+            // As with the other templates, JSON mode is a prompt instruction.
+            if let Some(instruction) = &opts.json_instruction {
+                simple.push(ChatMessage::system(instruction.clone()));
+            }
+            simple.extend(messages.iter().map(|m| ChatMessage::new(m.role, m.content.clone())));
+            let name = effort_name.unwrap_or(opts.reasoning_effort.as_str());
+            let effort = loopy_gguf::inkling2_effort_from_name(&name.to_ascii_lowercase())
+                .ok_or("Unsupported Inkling 2 reasoning_effort.")?;
+            Ok(format_inkling2_chat_with_effort(&simple, effort))
         }
     }
 }
@@ -748,7 +759,18 @@ pub async fn chat_completions(
         tool_choice_instruction,
         json_instruction,
     };
-    let prompt_text = format_for_arch(state.arch, &rich_messages, &opts);
+    let prompt_text = match format_for_arch(
+        &state,
+        &rich_messages,
+        &opts,
+        req.tool_choice.as_ref(),
+        req.reasoning_effort.as_deref(),
+    ) {
+        Ok(prompt) => prompt,
+        Err(msg) => {
+            return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", "unsupported_chat", msg);
+        }
+    };
     if prompt_cannot_fit(&state, &prompt_text) {
         return openai_error(
             StatusCode::BAD_REQUEST,
@@ -1204,7 +1226,15 @@ pub async fn completions(
 
     let raw_prompt = match req.prompt {
         Some(PromptParam::Single(s)) => s,
-        Some(PromptParam::Many(mut v)) if !v.is_empty() => v.remove(0),
+        Some(PromptParam::Many(mut v)) if v.len() == 1 => v.pop().unwrap(),
+        Some(PromptParam::Many(v)) if v.len() > 1 => {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "unsupported_multiple_prompts",
+                "Send one prompt per completion request.",
+            );
+        }
         _ => {
             return openai_error(
                 StatusCode::BAD_REQUEST,
@@ -1568,7 +1598,10 @@ pub async fn anthropic_messages(
         tool_choice_instruction,
         json_instruction: None,
     };
-    let prompt_text = format_for_arch(state.arch, &rich_messages, &opts);
+    let prompt_text = match format_for_arch(&state, &rich_messages, &opts, req.tool_choice.as_ref(), None) {
+        Ok(prompt) => prompt,
+        Err(msg) => return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
+    };
     if prompt_cannot_fit(&state, &prompt_text) {
         return anthropic_error(
             StatusCode::BAD_REQUEST,
@@ -1977,6 +2010,134 @@ mod tests {
     use tokio::sync::mpsc::UnboundedSender;
 
     type Job = (UnboundedSender<StreamEvent>, Response);
+
+    fn inkling_state(template: &str) -> (AppState, std::sync::mpsc::Receiver<InferenceJob>) {
+        use super::super::engine_pool::{ServeBackend, ServerMetrics};
+        use loopy_gguf::{GgufArray, GgufBuilder, GgufFile, Tokenizer};
+        use std::sync::{atomic::AtomicU64, Arc};
+
+        let mut tokens: Vec<String> = (0..=255)
+            .map(|b| loopy_gguf::tokenizer::gpt2_byte_to_char(b).to_string())
+            .collect();
+        let mut kinds = vec![1; tokens.len()];
+        for tag in [
+            "<|message_model|>", "<|message_system|>", "<|message_user|>",
+            "<|content_text|>", "<|content_thinking|>", "<|end_message|>",
+            "<|content_model_end_sampling|>",
+        ] {
+            tokens.push(tag.to_string());
+            kinds.push(3);
+        }
+        let mut builder = GgufBuilder::new()
+            .kv_str("general.architecture", "inkling2_loop")
+            .kv_str("tokenizer.ggml.model", "gpt2")
+            .kv_str("tokenizer.chat_template", template)
+            .kv_u32("tokenizer.ggml.eos_token_id", tokens.len() as u32 - 1)
+            .kv_array("tokenizer.ggml.tokens", GgufArray::String(tokens))
+            .kv_array("tokenizer.ggml.token_type", GgufArray::I32(kinds));
+        builder.add_f32_tensor("output.weight", &[1], &[1.0]);
+        let gguf = GgufFile::from_bytes(builder.build()).unwrap();
+        let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf).unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let state = AppState {
+            model_id: "inkling".into(),
+            model_aliases: vec![],
+            assistant_id: None,
+            arch: ModelArch::Inkling2,
+            spec_name: "off".into(),
+            max_batch: 1,
+            default_max_tokens: 8,
+            ctx_size: 4096,
+            max_queue: 16,
+            timeout_secs: 2,
+            default_reasoning_effort: ReasoningEffort::Off,
+            api_key: None,
+            cors_origin: None,
+            max_token_bytes: max_token_bytes(&tokenizer),
+            no_ui: true,
+            created_unix: 0,
+            req_counter: Arc::new(AtomicU64::new(1)),
+            metrics: Arc::new(ServerMetrics::new()),
+            tokenizer,
+            backend: ServeBackend::Batch { tx },
+        };
+        (state, rx)
+    }
+
+    fn chat_request(mut options: Value) -> ChatCompletionRequest {
+        options["messages"] = json!([{"role": "user", "content": "Hello"}]);
+        serde_json::from_value(options).unwrap()
+    }
+
+    #[tokio::test]
+    async fn base_inkling_accepts_raw_completions_only_and_never_drops_prompts() {
+        let (state, jobs) = inkling_state(" ");
+        let chat = chat_completions(State(state.clone()), Json(chat_request(json!({})))).await;
+        assert_eq!(chat.status(), StatusCode::BAD_REQUEST);
+        let ant = serde_json::from_value(json!({"messages":[{"role":"user","content":"Hi"}]})).unwrap();
+        let resp = anthropic_messages(State(state.clone()), HeaderMap::new(), Json(ant)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let req = serde_json::from_value(json!({"prompt":["one","two"]})).unwrap();
+        let resp = completions(State(state.clone()), Json(req)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(jobs.try_recv().is_err());
+
+        let worker = tokio::task::spawn_blocking(move || {
+            let job = jobs.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert!(!job.preserve_special_tags);
+            job.tx.send(done_event()).unwrap();
+            job.prompt_tokens
+        });
+        let req = serde_json::from_value(json!({"prompt":["Hello"]})).unwrap();
+        let resp = completions(State(state.clone()), Json(req)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(state.tokenizer.decode(&worker.await.unwrap(), false).unwrap(), "Hello");
+    }
+
+    #[tokio::test]
+    async fn inkling_rejects_tools_before_dispatch() {
+        let (state, jobs) = inkling_state("template");
+        for options in [
+            json!({"tools": [{"type":"function","function":{"name":"get_time"}}]}),
+            json!({"tool_choice":"required"}),
+            json!({"tool_choice":{"type":"function","function":{"name":"get_time"}}}),
+        ] {
+            let resp = chat_completions(State(state.clone()), Json(chat_request(options))).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+        let req = serde_json::from_value(json!({"messages":[{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"1","content":"time"}
+        ]}]})).unwrap();
+        let resp = anthropic_messages(State(state), HeaderMap::new(), Json(req)).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(jobs.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn inkling_json_instructions_and_effort_reach_the_worker() {
+        for (effort, expected) in [
+            ("off", "0"), ("minimal", "0.1"), ("low", "0.2"),
+            ("medium", "0.7"), ("high", "0.9"), ("xhigh", "0.99"),
+        ] {
+            let (state, jobs) = inkling_state("template");
+            let worker = tokio::task::spawn_blocking(move || {
+                let job = jobs.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert!(job.preserve_special_tags);
+                job.tx.send(done_event()).unwrap();
+                job.prompt_tokens
+            });
+            let req = chat_request(json!({
+                "reasoning_effort": effort,
+                "response_format": { "type":"json_object" }
+            }));
+            let resp = chat_completions(State(state.clone()), Json(req)).await;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let prompt = state.tokenizer.decode(&worker.await.unwrap(), false).unwrap();
+            assert!(prompt.contains("Respond with valid JSON"), "{prompt}");
+            assert!(prompt.contains(&format!("Thinking effort level: {expected}<|end_message|>")), "{prompt}");
+            assert!(prompt.contains("<|content_text|>Hello<|end_message|>"), "{prompt}");
+        }
+    }
 
     fn parser() -> AssistantOutputParser {
         AssistantOutputParser::new(false, HashMap::new())

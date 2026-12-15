@@ -17,7 +17,7 @@ use crate::common::{
     format_chat_for_arch, resolve_spec_mode_for_arch, LoadedQwen4Runtime,
 };
 use crate::common::{
-    detect_model_arch, prepare_prefix_cache_safe, LoadedRuntime, RuntimeOpts,
+    detect_prompt_arch, prepare_prefix_cache_safe, LoadedRuntime, RuntimeOpts,
 };
 use crate::sys::{format_bytes, peak_rss_bytes};
 use crate::SpecArg;
@@ -539,15 +539,11 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
                 continue;
             }
             messages.push(ChatMessage::user(trimmed.to_string()));
-            let formatted = if rt.tokenizer.has_chat_template() {
-                format_chat_for_arch(
-                    ModelArch::Inkling2,
-                    &messages,
-                    ChatFormatOptions::default(),
-                )
-            } else {
-                trimmed.to_string()
-            };
+            let formatted = format_chat_for_arch(
+                ModelArch::Inkling2,
+                &messages,
+                ChatFormatOptions::default(),
+            );
             let prompt_tokens = rt
                 .tokenizer
                 .encode(&formatted, rt.tokenizer.add_bos_token())?;
@@ -560,7 +556,7 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
     }
 
     let raw_prompt = raw_prompt.unwrap_or_default();
-    let formatted = if args.chat_template && rt.tokenizer.has_chat_template() {
+    let formatted = if args.chat_template {
         let mut msgs = Vec::new();
         if let Some(ref sys) = args.system {
             if !sys.is_empty() {
@@ -716,15 +712,11 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
                 continue;
             }
             messages.push(ChatMessage::user(trimmed.to_string()));
-            let formatted = if rt.tokenizer.has_chat_template() {
-                format_chat_for_arch(
-                    ModelArch::Inkling2,
-                    &messages,
-                    ChatFormatOptions::default(),
-                )
-            } else {
-                trimmed.to_string()
-            };
+            let formatted = format_chat_for_arch(
+                ModelArch::Inkling2,
+                &messages,
+                ChatFormatOptions::default(),
+            );
             let prompt_tokens = rt
                 .tokenizer
                 .encode(&formatted, rt.tokenizer.add_bos_token())?;
@@ -737,7 +729,7 @@ fn execute_inkling2(args: RunArgs, raw_prompt: Option<String>) -> anyhow::Result
     }
 
     let raw_prompt = raw_prompt.unwrap_or_default();
-    let formatted = if args.chat_template && rt.tokenizer.has_chat_template() {
+    let formatted = if args.chat_template {
         let mut msgs = Vec::new();
         if let Some(ref sys) = args.system {
             if !sys.is_empty() {
@@ -807,7 +799,10 @@ pub fn execute(mut args: RunArgs) -> anyhow::Result<()> {
         Some(read_one_shot_prompt(&args)?)
     };
 
-    match detect_model_arch(&args.model)? {
+    if !args.chat && !args.chat_template && args.system.as_ref().is_some_and(|s| !s.is_empty()) {
+        anyhow::bail!("--system requires --chat or --chat-template");
+    }
+    match detect_prompt_arch(&args.model, args.chat || args.chat_template)? {
         ModelArch::Qwen4 => return execute_qwen4(args, raw_prompt),
         ModelArch::Inkling2 => return execute_inkling2(args, raw_prompt),
         ModelArch::Gemma4 => {}
