@@ -124,8 +124,8 @@ impl BatchedQsaCache {
         let kv_slot_elems = cap * cfg.n_kv_heads * cfg.head_dim;
         let k_buf = device.alloc_zeroed((max_batch * kv_slot_elems * 2).max(16), Some("q4b_kv_k"))?;
         let v_buf = device.alloc_zeroed((max_batch * kv_slot_elems * 2).max(16), Some("q4b_kv_v"))?;
-        let (k_raw_buf, k_pool_buf) = if compress_ratio > 0 {
-            let max_blocks = (cap / compress_ratio).max(1);
+        let (k_raw_buf, k_pool_buf) = if let Some(blocks) = cap.checked_div(compress_ratio) {
+            let max_blocks = blocks.max(1);
             let raw_slot_elems = cap * cfg.indexer_head_dim;
             let pool_slot_elems = max_blocks * cfg.indexer_head_dim;
             (
@@ -163,11 +163,7 @@ impl BatchedQsaCache {
 
     #[inline]
     fn max_blocks(&self) -> usize {
-        if self.compress_ratio > 0 {
-            (self.capacity / self.compress_ratio).max(1)
-        } else {
-            1
-        }
+        self.capacity.checked_div(self.compress_ratio).unwrap_or(1).max(1)
     }
 
     #[inline]
@@ -209,10 +205,10 @@ impl BatchedQsaCache {
         self.k_buf = next_k;
         self.v_buf = next_v;
 
-        if self.compress_ratio > 0 {
+        if let Some(blocks) = next_cap.checked_div(self.compress_ratio) {
             let old_raw_slot = self.kraw_slot_elems();
             let old_pool_slot = self.kpool_slot_elems();
-            let new_max_blocks = (next_cap / self.compress_ratio).max(1);
+            let new_max_blocks = blocks.max(1);
             let new_raw_slot = next_cap * self.indexer_head_dim;
             let new_pool_slot = new_max_blocks * self.indexer_head_dim;
             let next_raw = device.alloc_zeroed(

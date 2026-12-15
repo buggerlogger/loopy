@@ -347,7 +347,7 @@ impl BatchInkling2Engine {
 
         if cfg.head_dim == 0
             || cfg.head_dim > 128
-            || cfg.head_dim % 8 != 0
+            || !cfg.head_dim.is_multiple_of(8)
             || cfg.rel_dim > 16
             || cfg.gqa_group() == 0
             || cfg.gqa_group() > INK2_MAX_GQA
@@ -365,9 +365,9 @@ impl BatchInkling2Engine {
                 cfg.conv_kernel
             )));
         }
-        if cfg.hidden_size % 64 != 0
-            || cfg.expert_ff_dim % 64 != 0
-            || cfg.expert_ff_dim % INK2PF_SITU_ROWS != 0
+        if !cfg.hidden_size.is_multiple_of(64)
+            || !cfg.expert_ff_dim.is_multiple_of(64)
+            || !cfg.expert_ff_dim.is_multiple_of(INK2PF_SITU_ROWS)
             || cfg.n_experts > INK2PF_MAX_EXPERTS
             || cfg.n_experts_used == 0
             || cfg.n_experts_used > INK2PF_MAX_TOPK
@@ -383,8 +383,8 @@ impl BatchInkling2Engine {
                 cfg.situ_beta
             )));
         }
-        if cfg.kv_dim() % 8 != 0
-            || cfg.q_dim() % 8 != 0
+        if !cfg.kv_dim().is_multiple_of(8)
+            || !cfg.q_dim().is_multiple_of(8)
             || 2 * cfg.hidden_size + 8 > 12 * 1024
             || cfg.q_dim() + 8 > 12 * 1024
         {
@@ -450,8 +450,8 @@ impl BatchInkling2Engine {
                     + (n_slots as u64) * (max_batch as u64) * (hist_slot_bytes as u64);
                 let budget = free_bytes.saturating_sub(reserve.saturating_add(fixed_bytes));
                 let per_tok_full = (max_batch as u64) * (n_full_cap_layers as u64) * (per_row_bytes as u64);
-                if per_tok_full > 0 {
-                    let fit_ctx = ((budget / per_tok_full) as usize / 64 * 64).max(64);
+                if let Some(tokens) = budget.checked_div(per_tok_full) {
+                    let fit_ctx = (tokens as usize / 64 * 64).max(64);
                     if fit_ctx < max_context {
                         max_context = fit_ctx;
                     }
@@ -504,8 +504,8 @@ impl BatchInkling2Engine {
         let ctrl_batch_ok = if cfg.has_loop() {
             let rank_ok = cfg.loop_gate_rank > 0
                 && cfg.loop_gate_rank <= 2048
-                && cfg.loop_gate_rank % 8 == 0
-                && cfg.hidden_size % 32 == 0;
+                && cfg.loop_gate_rank.is_multiple_of(8)
+                && cfg.hidden_size.is_multiple_of(32);
             let fmt_ok = weights.layers.iter().all(|lw| {
                 lw.loop_w
                     .as_ref()

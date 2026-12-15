@@ -340,7 +340,7 @@ fn make_act(gpu: &mut Gpu, x: &[f32], n: usize, k: usize, kind: u32) -> HostAct 
                 .map(|&v| host::bf16_val(host::bf16_rn(v)) as f64)
                 .collect()
         }
-        INK2PF_ACT_BF16_SPLIT | _ => {
+        INK2PF_ACT_BF16_SPLIT => {
             // bf16 pair for the BF16 tensor-core GEMM.
             bf = (gpu.zeros(n * k * 2), gpu.zeros(n * k * 2));
             act.q = bf.0;
@@ -355,6 +355,7 @@ fn make_act(gpu: &mut Gpu, x: &[f32], n: usize, k: usize, kind: u32) -> HostAct 
                 })
                 .collect()
         }
+        _ => panic!("unsupported prefill activation kind {kind}"),
     };
     pf::prep(&gpu.stream, &prep).expect("prep");
     // The device encoding must equal the host mirror bit for bit.
@@ -774,7 +775,7 @@ fn route_counts_bn(gpu: &mut Gpu, counts: &[usize], bn_uniform: u32) -> Routed {
     let n_exp = counts.len();
     let topk = 2usize;
     let n_pairs: usize = counts.iter().sum();
-    assert!(n_pairs % 2 == 0);
+    assert!(n_pairs.is_multiple_of(2));
     let n_tok = n_pairs / 2;
     assert!(counts.iter().all(|&c| c <= n_tok), "an expert cannot take a token twice");
     // Expert list sorted by expert. Token t takes entries t and t + n_tok, which differ because

@@ -405,10 +405,10 @@ impl CudaInkling2Engine {
         let bad = |msg: String| Err(EngineError::InvalidConfig(msg));
 
         // Limits of the kernels in inkling2.cu.
-        if d % 8 != 0 || d > 5888 {
+        if !d.is_multiple_of(8) || d > 5888 {
             return bad(format!("inkling2: hidden size {d} must be a multiple of 8 and at most 5888"));
         }
-        if cfg.head_dim % 8 != 0 || cfg.head_dim > 256 {
+        if !cfg.head_dim.is_multiple_of(8) || cfg.head_dim > 256 {
             return bad(format!("inkling2: head dim {} must be a multiple of 8 and at most 256", cfg.head_dim));
         }
         if cfg.gqa_group() > INK2_MAX_GQA {
@@ -423,7 +423,7 @@ impl CudaInkling2Engine {
                 cfg.n_experts, cfg.n_experts_used
             ));
         }
-        if cfg.expert_ff_dim % 32 != 0 {
+        if !cfg.expert_ff_dim.is_multiple_of(32) {
             return bad(format!("inkling2: expert width {} must be a multiple of 32", cfg.expert_ff_dim));
         }
         if cfg.rel_dim > 64 || cfg.loop_gate_rank > 8192 {
@@ -651,7 +651,7 @@ impl CudaInkling2Engine {
             _owned: owned,
         };
         let cfg_ref = engine.weights.config();
-        if cfg_ref.head_dim <= 128 && cfg_ref.rel_dim <= 16 && cfg_ref.hidden_size % 32 == 0 {
+        if cfg_ref.head_dim <= 128 && cfg_ref.rel_dim <= 16 && cfg_ref.hidden_size.is_multiple_of(32) {
             let probe = engine.build_mega_args(true);
             if let Ok(cap) = km::max_ctas(&probe) {
                 let req = env_usize("LOOPY_INKLING2_MEGA_CTAS").unwrap_or(0) as u32;

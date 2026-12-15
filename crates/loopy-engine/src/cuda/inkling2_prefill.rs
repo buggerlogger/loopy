@@ -441,7 +441,7 @@ fn check_supported(weights: &Inkling2Weights) -> Result<()> {
     let cfg = weights.config();
     let no = |msg: String| Err(EngineError::Unsupported(format!("inkling2 fast prefill: {msg}")));
     let d = cfg.hidden_size;
-    if d % 32 != 0 || cfg.q_dim() % 32 != 0 || cfg.expert_ff_dim % 32 != 0 {
+    if !d.is_multiple_of(32) || !cfg.q_dim().is_multiple_of(32) || !cfg.expert_ff_dim.is_multiple_of(32) {
         return no(format!(
             "hidden {d}, query width {} and expert width {} must be multiples of 32",
             cfg.q_dim(),
@@ -452,10 +452,13 @@ fn check_supported(weights: &Inkling2Weights) -> Result<()> {
     if 2 * d + 8 > 12 * 1024 || cfg.q_dim() + 8 > 12 * 1024 {
         return no(format!("hidden {d} or query width {} too wide for the prep kernel", cfg.q_dim()));
     }
-    if cfg.kv_dim() % 8 != 0 || cfg.head_dim > 256 {
+    if !cfg.kv_dim().is_multiple_of(8) || cfg.head_dim > 256 {
         return no(format!("KV width {} or head dim {} out of range", cfg.kv_dim(), cfg.head_dim));
     }
-    if cfg.n_heads % cfg.n_kv_heads != 0 || cfg.gqa_group() > INK2PF_MAX_GQA {
+    if cfg.n_kv_heads == 0
+        || !cfg.n_heads.is_multiple_of(cfg.n_kv_heads)
+        || cfg.gqa_group() > INK2PF_MAX_GQA
+    {
         return no(format!("{} query heads per KV head", cfg.gqa_group()));
     }
     if cfg.rel_dim == 0 || cfg.rel_dim > 32 {
@@ -471,7 +474,7 @@ fn check_supported(weights: &Inkling2Weights) -> Result<()> {
     {
         return no(format!("{} experts with top {}", cfg.n_experts, cfg.n_experts_used));
     }
-    if cfg.has_loop() && (cfg.loop_gate_rank == 0 || cfg.loop_gate_rank > 2048 || d % 8 != 0) {
+    if cfg.has_loop() && (cfg.loop_gate_rank == 0 || cfg.loop_gate_rank > 2048 || !d.is_multiple_of(8)) {
         return no(format!("controller rank {}", cfg.loop_gate_rank));
     }
     if cfg.situ_beta == 0.0 {
@@ -517,7 +520,7 @@ fn check_supported(weights: &Inkling2Weights) -> Result<()> {
         {
             return no(format!("layer {il}: unexpected expert stack shape"));
         }
-        if (2 * cfg.expert_ff_dim) % (2 * INK2PF_SITU_ROWS) != 0 {
+        if !(2 * cfg.expert_ff_dim).is_multiple_of(2 * INK2PF_SITU_ROWS) {
             return no(format!("expert width {} is not a multiple of {INK2PF_SITU_ROWS}", cfg.expert_ff_dim));
         }
         if let Some(lp) = lw.loop_w {

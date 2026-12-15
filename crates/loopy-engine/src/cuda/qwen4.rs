@@ -671,8 +671,8 @@ impl QsaDeviceCache {
         let v_bytes = cap * cfg.n_kv_heads * cfg.value_dim * 2;
         let k_buf = device.alloc_zeroed(k_bytes.max(16), Some("qwen4_qsa_k"))?;
         let v_buf = device.alloc_zeroed(v_bytes.max(16), Some("qwen4_qsa_v"))?;
-        let (k_raw_buf, k_pool_buf) = if compress_ratio > 0 {
-            let max_blocks = (cap / compress_ratio).max(1);
+        let (k_raw_buf, k_pool_buf) = if let Some(blocks) = cap.checked_div(compress_ratio) {
+            let max_blocks = blocks.max(1);
             let raw_bytes = cap * cfg.indexer_head_dim * 4;
             let pool_bytes = max_blocks * cfg.indexer_head_dim * 4;
             (
@@ -697,11 +697,7 @@ impl QsaDeviceCache {
     }
 
     fn max_blocks(&self) -> usize {
-        if self.compress_ratio > 0 {
-            (self.capacity / self.compress_ratio).max(1)
-        } else {
-            1
-        }
+        self.capacity.checked_div(self.compress_ratio).unwrap_or(1).max(1)
     }
 
     fn grow(
@@ -735,8 +731,8 @@ impl QsaDeviceCache {
         self.k_buf = next_k;
         self.v_buf = next_v;
 
-        if self.compress_ratio > 0 {
-            let max_blocks = (next_cap / self.compress_ratio).max(1);
+        if let Some(blocks) = next_cap.checked_div(self.compress_ratio) {
+            let max_blocks = blocks.max(1);
             let next_raw = device.alloc_zeroed(
                 (next_cap * self.indexer_head_dim * 4).max(16),
                 Some("qwen4_idx_kraw"),
@@ -1918,7 +1914,7 @@ impl CudaQwen4Engine {
             || cfg.n_heads > 16
             || cfg.ssm_state_size != 128
             || cfg.hidden_size < 512
-            || cfg.hidden_size % 32 != 0
+            || !cfg.hidden_size.is_multiple_of(32)
         {
             return false;
         }
@@ -8786,7 +8782,7 @@ impl CudaQwen4Engine {
         } else if was_k1_pp {
             debug_assert_eq!(n_verify, 2);
             if n_keep < n_verify {
-                let new_bank = if self.k1_state_parity % 3 == 0 { 1 } else { 0 };
+                let new_bank = if self.k1_state_parity.is_multiple_of(3) { 1 } else { 0 };
                 self.k1_state_parity = new_bank;
                 self.bank_triplet = if new_bank == 0 {
                     BankTriplet { active: 0, mid: 1, alt: 2 }
@@ -10634,8 +10630,8 @@ impl CudaQwen4Engine {
                 next_change = next_change.min(cutoff);
             }
         }
-        if kpool > 0 {
-            let sparse_start = (indexer_top_k / kpool + 1) * kpool - 1;
+        if let Some(blocks) = indexer_top_k.checked_div(kpool) {
+            let sparse_start = (blocks + 1) * kpool - 1;
             if sparse_start > start_pos {
                 next_change = next_change.min(sparse_start);
             }

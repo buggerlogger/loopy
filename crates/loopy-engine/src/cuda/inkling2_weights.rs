@@ -200,7 +200,7 @@ impl<'a> Uploader<'a> {
     /// Device address of a zeroed u32 counter for the NVFP4 tensor `name`.
     fn bad_slot(&mut self, name: &str) -> Result<u64> {
         let i = self.bad_names.len();
-        if i % BAD_SCALE_SLOTS == 0 {
+        if i.is_multiple_of(BAD_SCALE_SLOTS) {
             let buf = self.device.alloc_zeroed(BAD_SCALE_SLOTS * 4, Some("ink2.bad_scales"))?;
             self.bad_slots.push(buf);
         }
@@ -260,7 +260,7 @@ impl<'a> Uploader<'a> {
     /// Float matrix `[rows][cols]` from host values. BF16 when `allow_bf16`, storage is enabled
     /// and every value is exact in BF16, else F32.
     fn float_mat(&mut self, data: &[f32], rows: usize, cols: usize, allow_bf16: bool, label: &str) -> Result<Ink2Mat> {
-        if cols % 8 != 0 {
+        if !cols.is_multiple_of(8) {
             return Err(tensor_err(label, format!("float row length {cols} is not a multiple of 8")));
         }
         debug_assert_eq!(data.len(), rows * cols);
@@ -365,7 +365,7 @@ impl<'a> Uploader<'a> {
         };
         match info.ggml_type {
             GgmlType::Q8_0 => {
-                if cols % 32 != 0 {
+                if !cols.is_multiple_of(32) {
                     return Err(tensor_err(&name, format!("Q8_0 row length {cols} is not a multiple of 32")));
                 }
                 let n_blocks = cols * rows / 32;
@@ -373,7 +373,7 @@ impl<'a> Uploader<'a> {
                     return Err(tensor_err(&name, format!("Q8_0 data is {} bytes, expected {}", raw.len(), n_blocks * 34)));
                 }
                 let tmp = self.stage_raw(raw)?;
-                if repack_q8_to_nvfp4 && cols % 64 == 0 {
+                if repack_q8_to_nvfp4 && cols.is_multiple_of(64) {
                     let n_pairs = n_blocks / 2;
                     let qs = self.alloc(n_pairs * 32, &name)?;
                     let scales = self.alloc(n_pairs * 4, &name)?;
@@ -391,7 +391,7 @@ impl<'a> Uploader<'a> {
                 }
             }
             GgmlType::NVFP4 => {
-                if cols % 64 != 0 {
+                if !cols.is_multiple_of(64) {
                     return Err(tensor_err(&name, format!("NVFP4 row length {cols} is not a multiple of 64")));
                 }
                 let n_blocks = cols * rows / 64;
@@ -408,7 +408,7 @@ impl<'a> Uploader<'a> {
                 mat.scales = scales.dev_ptr();
             }
             GgmlType::BF16 if allow_bf16 && self.bf16 => {
-                if cols % 8 != 0 {
+                if !cols.is_multiple_of(8) {
                     return Err(tensor_err(&name, format!("float row length {cols} is not a multiple of 8")));
                 }
                 let expected = cols.saturating_mul(rows).saturating_mul(2);
@@ -419,7 +419,7 @@ impl<'a> Uploader<'a> {
                 mat.qs = self.upload_bytes(raw, &name)?;
             }
             GgmlType::F32 | GgmlType::F16 | GgmlType::BF16 | GgmlType::F8_E4M3 => {
-                if cols % 8 != 0 {
+                if !cols.is_multiple_of(8) {
                     return Err(tensor_err(&name, format!("float row length {cols} is not a multiple of 8")));
                 }
                 let data = self.gguf.dequantize_tensor(&name)?;
@@ -435,8 +435,8 @@ impl<'a> Uploader<'a> {
             | GgmlType::IQ4_XS
             | GgmlType::Q3_K
             | GgmlType::Q2_K => {
-                if cols % 32 != 0 {
-                    if cols % 8 != 0 {
+                if !cols.is_multiple_of(32) {
+                    if !cols.is_multiple_of(8) {
                         return Err(tensor_err(&name, format!("row length {cols} is not a multiple of 8")));
                     }
                     let data = self.gguf.dequantize_tensor(&name)?;
@@ -785,7 +785,7 @@ fn requantize_rows_for_cuda(
                 | GgmlType::Q3_K
                 | GgmlType::Q2_K
         );
-    let to_nvfp4 = cols % 64 == 0 && (expert_low_bit || repack_to_nvfp4);
+    let to_nvfp4 = cols.is_multiple_of(64) && (expert_low_bit || repack_to_nvfp4);
     let dst_row_bytes = if to_nvfp4 { (cols / 64) * 36 } else { (cols / 32) * 34 };
     let mut out = Vec::with_capacity(dst_row_bytes.saturating_mul(rows));
     let mut row_f32 = vec![0.0f32; cols];
