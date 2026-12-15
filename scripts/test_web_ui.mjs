@@ -130,6 +130,29 @@ test('a stopped empty reply can be retried without another user message', async 
   assert.deepEqual(chat.saved().map((m) => m.content), ['hello', 'ok']);
 });
 
+test('base models complete only the current raw prompt and preserve whitespace on retry', async () => {
+  const sent = [];
+  const chat = await openChat((url, opts) => {
+    sent.push({ url, body: JSON.parse(opts.body) });
+    return new Response('data: {"choices":[{"text":"answer"}]}\n\n' + done);
+  }, history, { supports_chat: false });
+  assert.equal(chat.el('param-system').disabled, true);
+  assert.equal(chat.el('reasoning-effort').disabled, true);
+  assert.match(chat.el('prompt-mode').textContent, /latest prompt/);
+  assert.match(chat.el('connect-code').textContent, /\/v1\/completions/);
+  const prompt = '  Complete this\n    ';
+  await chat.send(prompt);
+  await chat.retry();
+  assert.equal(sent.length, 2);
+  for (const { url, body } of sent) {
+    assert.equal(url, '/v1/completions');
+    assert.equal(body.prompt, prompt);
+    assert.equal(body.messages, undefined);
+    assert.equal(body.reasoning_effort, undefined);
+  }
+  assert.deepEqual(chat.saved().map((m) => m.content), ['hello', 'original', prompt, 'answer']);
+});
+
 test('escapeHtml neutralizes XSS vectors', () => {
   const escaped = md.escapeHtml(`<script>alert("x&'y")</script>`);
   assert.equal(

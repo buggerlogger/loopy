@@ -66,6 +66,14 @@
     return state.threads.find((t) => t.id === state.activeThreadId) || state.threads[0];
   }
 
+  function supportsChat() {
+    return state.serverInfo.supports_chat !== false;
+  }
+
+  function completionEndpoint() {
+    return supportsChat() ? '/v1/chat/completions' : '/v1/completions';
+  }
+
   function authHeaders(extra = {}) {
     const h = { ...extra };
     if (state.settings.apiKey && state.settings.apiKey.trim()) {
@@ -250,8 +258,8 @@
       const empty = document.createElement('div');
       empty.className = 'empty-state';
       empty.innerHTML =
-        `<h2>Start a conversation</h2>` +
-        `<div class="muted">Running against <code>${escapeHtml(state.serverInfo.model)}</code> over <code>/v1/chat/completions</code></div>` +
+        `<h2>${supportsChat() ? 'Start a conversation' : 'Continue a text prompt'}</h2>` +
+        `<div class="muted">Running against <code>${escapeHtml(state.serverInfo.model)}</code> over <code>${completionEndpoint()}</code></div>` +
         `<div class="prompt-chips"></div>`;
       const chips = empty.querySelector('.prompt-chips');
       const samples = [
@@ -423,8 +431,8 @@
   }
 
   function sendMessage() {
-    const text = chatInputEl.value.trim();
-    if (!text || state.pending) return;
+    const text = supportsChat() ? chatInputEl.value.trim() : chatInputEl.value;
+    if (!text.trim() || state.pending) return;
     const t = currentThread();
     t.messages.push({ role: 'user', content: text });
     if (t.title === 'New chat') {
@@ -441,12 +449,17 @@
     if (state.pending) return;
     const index = thread.messages.length - (replace ? 1 : 0);
     setError('');
-    const apiMessages = [];
-    if (state.settings.systemPrompt.trim()) {
-      apiMessages.push({ role: 'system', content: state.settings.systemPrompt.trim() });
-    }
-    for (const m of thread.messages.slice(0, index)) {
-      apiMessages.push({ role: m.role, content: m.content });
+    const chat = supportsChat();
+    const input = chat
+      ? { messages: [], reasoning_effort: state.settings.reasoningEffort }
+      : { prompt: thread.messages[index - 1].content };
+    if (chat) {
+      if (state.settings.systemPrompt.trim()) {
+        input.messages.push({ role: 'system', content: state.settings.systemPrompt.trim() });
+      }
+      for (const m of thread.messages.slice(0, index)) {
+        input.messages.push({ role: m.role, content: m.content });
+      }
     }
 
     const assistantMsg = {
@@ -471,13 +484,13 @@
     let reader;
 
     try {
-      const resp = await fetch('/v1/chat/completions', {
+      const resp = await fetch(completionEndpoint(), {
         method: 'POST',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
         signal: controller.signal,
         body: JSON.stringify({
           model: state.serverInfo.model,
-          messages: apiMessages,
+          ...input,
           stream: true,
           stream_options: { include_usage: true },
           temperature: state.settings.temperature,
@@ -486,7 +499,6 @@
           max_tokens: state.settings.maxTokens,
           presence_penalty: state.settings.presencePenalty,
           frequency_penalty: state.settings.frequencyPenalty,
-          reasoning_effort: state.settings.reasoningEffort,
         }),
       });
 
@@ -531,7 +543,8 @@
           if (chunk.usage && typeof chunk.usage.completion_tokens === 'number') {
             completionTokens = chunk.usage.completion_tokens;
           }
-          const delta = chunk.choices?.[0]?.delta;
+          const choice = chunk.choices?.[0];
+          const delta = chat ? choice?.delta : { content: choice?.text };
           if (!delta) continue;
 
           if (delta.reasoning_content) {
@@ -590,13 +603,25 @@
     const v1 = base + '/v1';
     const model = state.serverInfo.model;
     const apiKey = state.settings.apiKey.trim() || 'not-needed';
+    const chat = supportsChat();
+    const prompt = chat ? 'Explain speculative decoding briefly.' : 'The first thing I noticed was';
+    const input = chat ? { messages: [{ role: 'user', content: prompt }] } : { prompt };
+    const [field, value] = Object.entries(input)[0];
+    const resource = chat ? 'chat.completions' : 'completions';
+    const body = JSON.stringify({ model, ...input, temperature: 0.6, stream: true }, null, 2);
+    const quote = (s) => "'" + s.replaceAll("'", "'\\''") + "'";
     const snippets = {
-      curl: `curl ${v1}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer ${apiKey}" \\\n  -d '{\n    "model": "${model}",\n    "messages": [{"role": "user", "content": "Explain speculative decoding briefly."}],\n    "temperature": 0.6,\n    "stream": true\n  }'`,
-      python: `from openai import OpenAI\n\nclient = OpenAI(base_url="${v1}", api_key="${apiKey}")\n\nstream = client.chat.completions.create(\n    model="${model}",\n    messages=[{"role": "user", "content": "Explain speculative decoding briefly."}],\n    temperature=0.6,\n    stream=True,\n)\nfor chunk in stream:\n    delta = chunk.choices[0].delta.content\n    if delta:\n        print(delta, end="", flush=True)`,
-      typescript: `import OpenAI from "openai";\n\nconst client = new OpenAI({ baseURL: "${v1}", apiKey: "${apiKey}" });\n\nconst res = await client.chat.completions.create({\n  model: "${model}",\n  messages: [{ role: "user", content: "Explain speculative decoding briefly." }],\n  temperature: 0.6,\n});\nconsole.log(res.choices[0].message.content);`,
-      anthropic: `import Anthropic from "@anthropic-ai/sdk";\n\nconst client = new Anthropic({ baseURL: "${base}", apiKey: "${apiKey}" });\n\nconst msg = await client.messages.create({\n  model: "${model}",\n  max_tokens: 512,\n  messages: [{ role: "user", content: "Hello from Anthropic SDK!" }],\n});\nconsole.log(msg.content);`,
-      cursor: `// OpenAI-compatible client settings (Cursor, Continue, OpenWebUI)\n{\n  "baseURL": "${v1}",\n  "apiKey": "${apiKey}",\n  "model": "${model}"\n}`,
+      curl: `curl ${base}${completionEndpoint()} \\\n  -H "Content-Type: application/json" \\\n  -H ${quote('Authorization: Bearer ' + apiKey)} \\\n  -d ${quote(body)}`,
+      python: `from openai import OpenAI\n\nclient = OpenAI(base_url=${JSON.stringify(v1)}, api_key=${JSON.stringify(apiKey)})\n\nstream = client.${resource}.create(\n    model=${JSON.stringify(model)},\n    ${field}=${JSON.stringify(value)},\n    temperature=0.6,\n    stream=True,\n)\nfor chunk in stream:\n    if not chunk.choices:\n        continue\n    delta = chunk.choices[0].${chat ? 'delta.content' : 'text'}\n    if delta:\n        print(delta, end="", flush=True)`,
+      typescript: `import OpenAI from "openai";\n\nconst client = new OpenAI({ baseURL: ${JSON.stringify(v1)}, apiKey: ${JSON.stringify(apiKey)} });\n\nconst res = await client.${resource}.create({\n  model: ${JSON.stringify(model)},\n  ${field}: ${JSON.stringify(value)},\n  temperature: 0.6,\n});\nconsole.log(res.choices[0].${chat ? 'message.content' : 'text'});`,
+      anthropic: `import Anthropic from "@anthropic-ai/sdk";\n\nconst client = new Anthropic({ baseURL: ${JSON.stringify(base)}, apiKey: ${JSON.stringify(apiKey)} });\n\nconst msg = await client.messages.create({\n  model: ${JSON.stringify(model)},\n  max_tokens: 512,\n  messages: [{ role: "user", content: "Hello from Anthropic SDK!" }],\n});\nconsole.log(msg.content);`,
+      cursor: '// OpenAI-compatible client settings (Cursor, Continue, OpenWebUI)\n' +
+        JSON.stringify({ baseURL: v1, apiKey, model }, null, 2),
     };
+    if (!chat) {
+      snippets.anthropic = snippets.cursor =
+        'This base model supports /v1/completions only. Use the curl, Python or TypeScript tab.';
+    }
     const codeEl = document.getElementById('connect-code');
     if (codeEl) codeEl.textContent = snippets[state.activeSnippet] || snippets.curl;
     const baseEl = document.getElementById('connect-base-url');
@@ -625,12 +650,14 @@
     outEl.textContent = 'Sending test request...';
     const t0 = performance.now();
     try {
-      const resp = await fetch('/v1/chat/completions', {
+      const resp = await fetch(completionEndpoint(), {
         method: 'POST',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           model: state.serverInfo.model,
-          messages: [{ role: 'user', content: 'Reply with exactly: OK' }],
+          ...(supportsChat()
+            ? { messages: [{ role: 'user', content: 'Reply with exactly: OK' }] }
+            : { prompt: 'The answer is' }),
           max_tokens: 16,
           temperature: 0.0,
           stream: false,
@@ -649,7 +676,24 @@
     try {
       const r = await fetch('/health');
       const j = await r.json();
+      const changed = supportsChat() !== (j.supports_chat !== false);
       state.serverInfo = j;
+      if (changed) {
+        const chat = supportsChat();
+        effortSelect.disabled = !chat;
+        sysPromptEl.disabled = !chat;
+        chatInputEl.placeholder = chat
+          ? 'Send a message... (Shift+Enter for newline)'
+          : 'Enter a text prompt to continue...';
+        document.getElementById('prompt-mode').textContent = chat
+          ? 'OpenAI-compatible SSE stream'
+          : 'Base model. Only the latest prompt is sent.';
+        document.getElementById('test-api-endpoint').textContent = completionEndpoint();
+        document.getElementById('connect-title').textContent = chat
+          ? 'Connect an OpenAI or Anthropic client' : 'Connect an OpenAI text completion client';
+        renderMessages();
+        renderConnectSnippets();
+      }
       modelPill.textContent = j.model || 'loopy';
       statusDot.className = 'status-dot online';
     } catch {

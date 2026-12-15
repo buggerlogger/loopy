@@ -96,6 +96,9 @@ pub async fn health(State(state): State<AppState>) -> Json<Value> {
         "assistant": state.assistant_id,
         "backend": backend_name(),
         "arch": arch_name(state.arch),
+        "supports_chat": crate::common::check_chat_support(
+            state.arch, state.tokenizer.has_chat_template()
+        ).is_ok(),
         "spec_mode": state.spec_name,
         "max_batch": state.max_batch,
         "ctx_size": state.ctx_size,
@@ -2072,6 +2075,7 @@ mod tests {
     #[tokio::test]
     async fn base_inkling_accepts_raw_completions_only_and_never_drops_prompts() {
         let (state, jobs) = inkling_state(" ");
+        assert_eq!(health(State(state.clone())).await.0["supports_chat"], false);
         let chat = chat_completions(State(state.clone()), Json(chat_request(json!({})))).await;
         assert_eq!(chat.status(), StatusCode::BAD_REQUEST);
         let ant = serde_json::from_value(json!({"messages":[{"role":"user","content":"Hi"}]})).unwrap();
