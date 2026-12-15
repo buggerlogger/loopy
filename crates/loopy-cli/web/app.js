@@ -23,8 +23,7 @@
     settings: { ...DEFAULT_SETTINGS, ...loadJson(STORAGE_SETTINGS, {}) },
     serverInfo: { model: 'loopy-model', backend: 'cuda', spec_mode: 'auto', max_batch: 1 },
     statusSnapshot: null,
-    streaming: false,
-    abortCtrl: null,
+    pending: null,
     activeSnippet: 'curl',
   };
 
@@ -128,7 +127,7 @@
   });
 
   document.getElementById('new-chat-btn').addEventListener('click', () => {
-    if (state.streaming) stopGeneration();
+    if (state.pending) stopGeneration();
     const t = newThread();
     state.threads.unshift(t);
     state.activeThreadId = t.id;
@@ -213,7 +212,7 @@
       del.title = 'Delete chat';
       del.addEventListener('click', (e) => {
         e.stopPropagation();
-        if (state.streaming && t.id === state.activeThreadId) stopGeneration();
+        if (state.pending && t.id === state.activeThreadId) stopGeneration();
         state.threads = state.threads.filter((x) => x.id !== t.id);
         if (state.threads.length === 0) state.threads.push(newThread());
         if (!state.threads.some((x) => x.id === state.activeThreadId)) {
@@ -226,7 +225,7 @@
       btn.appendChild(del);
 
       btn.addEventListener('click', () => {
-        if (state.streaming) stopGeneration();
+        if (state.pending) stopGeneration();
         state.activeThreadId = t.id;
         renderThreads();
         renderMessages();
@@ -235,9 +234,18 @@
     }
   }
 
-  function renderMessages() {
+  function renderMessages(onlyPending = false) {
     const t = currentThread();
-    messagesEl.innerHTML = '';
+    const pending = state.pending?.thread === t ? state.pending : null;
+    // Keep saved replies intact while rendering an in-progress replacement.
+    let messages = t.messages;
+    if (pending && onlyPending && messagesEl.lastElementChild) {
+      messagesEl.lastElementChild.remove();
+      messages = [pending.reply];
+    } else {
+      messagesEl.innerHTML = '';
+      if (pending) messages = [...messages.slice(0, pending.index), pending.reply];
+    }
     if (t.messages.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'empty-state';
@@ -266,7 +274,7 @@
       return;
     }
 
-    t.messages.forEach((m, idx) => {
+    messages.forEach((m, idx) => {
       const row = document.createElement('div');
       row.className = 'msg-row ' + m.role;
 
@@ -276,6 +284,12 @@
       who.textContent = m.role === 'user' ? 'You' : state.serverInfo.model;
       meta.appendChild(who);
 
+      if (m.incomplete) {
+        const badge = document.createElement('span');
+        badge.className = 'stats-badge';
+        badge.textContent = 'Incomplete';
+        meta.appendChild(badge);
+      }
       if (m.stats) {
         const badge = document.createElement('span');
         badge.className = 'stats-badge';
@@ -300,11 +314,11 @@
       });
       actions.appendChild(copyBtn);
 
-      if (m.role === 'assistant' && !state.streaming && idx === t.messages.length - 1) {
+      if (!state.pending && idx === t.messages.length - 1) {
         const regen = document.createElement('button');
         regen.type = 'button';
         regen.className = 'msg-action-btn';
-        regen.textContent = 'Regenerate';
+        regen.textContent = m.role === 'assistant' ? 'Regenerate' : 'Retry';
         regen.addEventListener('click', () => regenerateLast());
         actions.appendChild(regen);
       }
@@ -374,35 +388,43 @@
     }
   }
 
-  function stopGeneration() {
-    if (state.abortCtrl) {
-      state.abortCtrl.abort();
-      state.abortCtrl = null;
+  function finishGeneration(request, complete) {
+    if (state.pending !== request) return;
+    state.pending = null;
+    const { thread, reply, index } = request;
+    const partial = reply.content || reply.reasoning || reply.toolCalls.length;
+    // Keep partial output from a new reply, but never replace an existing
+    // answer with a partial retry. An empty cancellation leaves no placeholder.
+    if (complete || (partial && index === thread.messages.length)) {
+      reply.streaming = false;
+      reply.incomplete = !complete;
+      thread.messages[index] = reply;
     }
-    state.streaming = false;
     sendBtn.style.display = '';
     stopBtn.style.display = 'none';
-    const t = currentThread();
-    const last = t.messages[t.messages.length - 1];
-    if (last && last.streaming) last.streaming = false;
     saveThreads();
     renderMessages();
+  }
+
+  function stopGeneration() {
+    const request = state.pending;
+    if (!request) return;
+    request.controller.abort();
+    finishGeneration(request, false);
   }
 
   stopBtn.addEventListener('click', stopGeneration);
 
   function regenerateLast() {
     const t = currentThread();
-    if (t.messages.length === 0) return;
-    if (t.messages[t.messages.length - 1].role === 'assistant') {
-      t.messages.pop();
-    }
-    streamAssistantReply(t);
+    if (state.pending || !t.messages.length) return;
+    const replace = t.messages[t.messages.length - 1].role === 'assistant';
+    return streamAssistantReply(t, replace);
   }
 
   function sendMessage() {
     const text = chatInputEl.value.trim();
-    if (!text || state.streaming) return;
+    if (!text || state.pending) return;
     const t = currentThread();
     t.messages.push({ role: 'user', content: text });
     if (t.title === 'New chat') {
@@ -410,17 +432,20 @@
     }
     chatInputEl.value = '';
     chatInputEl.style.height = 'auto';
+    saveThreads();
     renderThreads();
-    streamAssistantReply(t);
+    return streamAssistantReply(t);
   }
 
-  async function streamAssistantReply(thread) {
+  async function streamAssistantReply(thread, replace = false) {
+    if (state.pending) return;
+    const index = thread.messages.length - (replace ? 1 : 0);
     setError('');
     const apiMessages = [];
     if (state.settings.systemPrompt.trim()) {
       apiMessages.push({ role: 'system', content: state.settings.systemPrompt.trim() });
     }
-    for (const m of thread.messages) {
+    for (const m of thread.messages.slice(0, index)) {
       apiMessages.push({ role: m.role, content: m.content });
     }
 
@@ -432,9 +457,9 @@
       streaming: true,
       stats: null,
     };
-    thread.messages.push(assistantMsg);
-    state.streaming = true;
-    state.abortCtrl = new AbortController();
+    const controller = new AbortController();
+    const request = { controller, thread, index, reply: assistantMsg };
+    state.pending = request;
     sendBtn.style.display = 'none';
     stopBtn.style.display = '';
     renderMessages();
@@ -442,12 +467,14 @@
     const tStart = performance.now();
     let firstTokenAt = null;
     let completionTokens = 0;
+    let complete = false;
+    let reader;
 
     try {
       const resp = await fetch('/v1/chat/completions', {
         method: 'POST',
         headers: authHeaders({ 'Content-Type': 'application/json' }),
-        signal: state.abortCtrl.signal,
+        signal: controller.signal,
         body: JSON.stringify({
           model: state.serverInfo.model,
           messages: apiMessages,
@@ -463,12 +490,14 @@
         }),
       });
 
+      if (state.pending !== request) return;
       if (!resp.ok) {
         let errMsg = `HTTP ${resp.status}`;
         try {
           const j = await resp.json();
           if (j?.error?.message) errMsg = `${resp.status}: ${j.error.message}`;
         } catch {}
+        if (state.pending !== request) return;
         if (resp.status === 401) {
           chatLayout.classList.remove('hide-params');
           errMsg += ' (Enter your API key in the right Parameters panel.)';
@@ -476,24 +505,25 @@
         throw new Error(errMsg);
       }
 
-      const reader = resp.body.getReader();
+      reader = resp.body.getReader();
       const decoder = new TextDecoder();
       let sseBuf = '';
 
-      while (true) {
+      stream: while (true) {
         const { done, value } = await reader.read();
-        if (done) break;
+        if (state.pending !== request) return;
+        if (done) throw new Error('The reply stream ended before completion.');
         sseBuf += decoder.decode(value, { stream: true });
         const { events, rest } = parseSseFrames(sseBuf);
         sseBuf = rest;
 
         for (const ev of events) {
-          if (ev.data === '[DONE]') continue;
+          if (ev.data === '[DONE]') break stream;
           let chunk;
           try {
             chunk = JSON.parse(ev.data);
           } catch {
-            continue;
+            throw new Error('The server sent an invalid reply frame.');
           }
           if (chunk.error) {
             throw new Error(chunk.error.message || 'Server error');
@@ -522,8 +552,8 @@
               });
             }
           }
-          renderMessages();
         }
+        if (events.length) renderMessages(true);
       }
 
       const tEnd = performance.now();
@@ -531,21 +561,14 @@
       const decodeMs = firstTokenAt ? Math.max(1, tEnd - firstTokenAt) : Math.max(1, tEnd - tStart);
       const tps = completionTokens > 1 ? ((completionTokens - 1) / (decodeMs / 1000)) : 0;
       assistantMsg.stats = { ttftMs, tps, tokens: completionTokens };
+      complete = true;
     } catch (err) {
-      if (err.name !== 'AbortError') {
+      if (state.pending === request && !controller.signal.aborted) {
         setError(err.message || String(err));
-        if (!assistantMsg.content && !assistantMsg.reasoning && assistantMsg.toolCalls.length === 0) {
-          thread.messages.pop();
-        }
       }
     } finally {
-      assistantMsg.streaming = false;
-      state.streaming = false;
-      state.abortCtrl = null;
-      sendBtn.style.display = '';
-      stopBtn.style.display = 'none';
-      saveThreads();
-      renderMessages();
+      if (reader) reader.cancel().catch(() => {});
+      finishGeneration(request, complete);
     }
   }
 
