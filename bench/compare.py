@@ -42,6 +42,11 @@ def parse_csv_or_list(values: list[str] | str) -> list[str]:
 
 def resolve_loopy_cmd(loopy_bin: str | None, skip_build: bool = False) -> list[str]:
     if loopy_bin:
+        # Keep spaces and Windows path separators intact for a literal file.
+        # Wrapper commands (e.g. cargo run --release --) still accept arguments.
+        binary = Path(loopy_bin)
+        if binary.is_file():
+            return [str(binary.resolve())]
         return shlex.split(loopy_bin)
     if not skip_build:
         subprocess.run(
@@ -49,10 +54,34 @@ def resolve_loopy_cmd(loopy_bin: str | None, skip_build: bool = False) -> list[s
             cwd=str(REPO_ROOT),
             check=True,
         )
-    release_bin = REPO_ROOT / "target/release/loopy"
+    executable = "loopy.exe" if sys.platform == "win32" else "loopy"
+    release_bin = REPO_ROOT / "target/release" / executable
     if release_bin.exists():
         return [str(release_bin)]
     return ["cargo", "run", "--release", "-p", "loopy-cli", "--"]
+
+
+def model_info(command: list[str], model: Path) -> dict[str, Any]:
+    """Use the GGUF metadata so renaming a checkpoint cannot change the benchmark."""
+    result = subprocess.run(
+        [*command, "inspect", str(model), "--json"], cwd=REPO_ROOT,
+        capture_output=True, encoding="utf-8",
+    )
+    if result.returncode:
+        raise RuntimeError(f"loopy inspect failed for {model} (rc={result.returncode}): {result.stderr[-2000:]}")
+    return json.loads(result.stdout)
+
+
+def default_prompts(info: dict[str, Any]) -> Path:
+    bench = REPO_ROOT / "bench"
+    arch = info["architecture"]
+    if arch in ("inkling2", "inkling2_loop"):
+        if not isinstance(info.get("has_chat_template"), bool):
+            raise ValueError("This loopy binary does not report chat template support. Set --prompts-json explicitly.")
+        return bench / ("prompts_inkling2.json" if info["has_chat_template"] else "prompts_inkling2_base.json")
+    if arch == "qwen4exp":
+        return bench / "prompts_qwen4.json"
+    return bench / "prompts.json"
 
 
 def run_loopy_bench(
@@ -110,7 +139,7 @@ def run_loopy_bench(
         cwd=str(REPO_ROOT),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
+        encoding="utf-8",
     )
     if proc.returncode != 0:
         raise RuntimeError(
@@ -1145,7 +1174,7 @@ def main() -> int:
     parser.add_argument(
         "--prompts-json",
         type=Path,
-        default=REPO_ROOT / "bench/prompts.json",
+        help="Prompt suite. Defaults to the model's architecture and available chat template.",
     )
     parser.add_argument(
         "--baseline-json",
@@ -1287,10 +1316,13 @@ def main() -> int:
     if args.skip_batch:
         batch_sizes = []
 
-    model_name_lower = args.model.name.lower()
-    is_gemma_model = "gemma" in model_name_lower
-    is_qwen4_model = "qwen4" in model_name_lower
-    is_inkling2_model = "inkling" in model_name_lower
+    loopy_cmd = resolve_loopy_cmd(args.loopy_bin, skip_build=args.skip_build)
+    args.model = args.model.resolve()
+    info = model_info(loopy_cmd, args.model)
+    args.prompts_json = args.prompts_json.resolve() if args.prompts_json else default_prompts(info)
+    is_gemma_model = info["architecture"].startswith("gemma")
+    is_qwen4_model = info["architecture"] == "qwen4exp"
+    is_inkling2_model = info["architecture"] in ("inkling2", "inkling2_loop")
     if is_inkling2_model and args.precision_reference == DEFAULT_PRECISION_REFERENCE:
         args.precision_reference = INKLING2_PRECISION_REFERENCE
 
@@ -1314,7 +1346,8 @@ def main() -> int:
     baseline_json_path: Path | None = args.baseline_json
     if baseline_json_path is None and args.llama_stored_json is not None:
         baseline_json_path = args.llama_stored_json
-    if baseline_json_path is None and is_gemma_model:
+    if (baseline_json_path is None and is_gemma_model and not args.loopy_only
+            and args.prompts_json == REPO_ROOT / "bench/prompts.json"):
         baseline_json_path = REPO_ROOT / "bench/results/llama_baseline.json"
 
     def filter_loopy_specs(raw: list[str] | str) -> list[str]:
@@ -1359,7 +1392,6 @@ def main() -> int:
             q2data = json.load(f)
         q2_baseline_refs = q2data.get("reference_prompts", {})
 
-    loopy_cmd = resolve_loopy_cmd(args.loopy_bin, skip_build=args.skip_build)
     print(f"loopy command: {' '.join(loopy_cmd)}", file=sys.stderr)
     print(
         f"rounds={args.rounds}, loopy_specs={loopy_specs}, llama_modes={llama_modes}, "

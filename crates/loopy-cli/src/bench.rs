@@ -272,6 +272,12 @@ pub(crate) fn prepare_prompts(
     let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
         let formatted = if entry.chat_template {
+            crate::common::check_chat_support(arch, tokenizer.has_chat_template()).map_err(|_| {
+                anyhow::anyhow!(
+                    "Prompt '{}' requires chat. This Inkling 2 checkpoint has no chat template. Set chat_template to false or use bench/prompts_inkling2_base.json.",
+                    entry.id
+                )
+            })?;
             format_chat_for_arch(
                 arch,
                 &[ChatMessage::user(&entry.prompt)],
@@ -511,9 +517,7 @@ fn resolve_prompts_path(
     } else if arch == ModelArch::Inkling2 {
         if !inkling2_has_chat_template(model_path) {
             let base_path = PathBuf::from("bench/prompts_inkling2_base.json");
-            if base_path.exists() {
-                return Some(base_path);
-            }
+            return base_path.exists().then_some(base_path);
         }
         let inkling2_path = PathBuf::from("bench/prompts_inkling2.json");
         if inkling2_path.exists() {
@@ -2462,6 +2466,27 @@ fn bench_warm_pass() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_benchmarks_accept_raw_prompts_and_reject_chat() {
+        use loopy_gguf::{build_mini_inkling2_gguf, GgufFile, MiniInkling2Spec};
+
+        let gguf = GgufFile::from_bytes(build_mini_inkling2_gguf(&MiniInkling2Spec::default()))
+            .unwrap();
+        let tokenizer = Tokenizer::from_gguf(&gguf).unwrap();
+        let mut entries: Vec<PromptEntry> =
+            serde_json::from_str(r#"[{"id":"base","prompt":" Hello "}]"#).unwrap();
+        let prepared = prepare_prompts(ModelArch::Inkling2, &tokenizer, &entries).unwrap();
+        assert_eq!(
+            prepared[0].tokens,
+            tokenizer.encode(" Hello ", tokenizer.add_bos_token()).unwrap()
+        );
+        entries[0].chat_template = true;
+        let err = prepare_prompts(ModelArch::Inkling2, &tokenizer, &entries)
+            .err()
+            .expect("chat requires a template");
+        assert!(err.to_string().contains("chat_template to false"));
+    }
 
     #[test]
     fn bench_schemas_roundtrip() {

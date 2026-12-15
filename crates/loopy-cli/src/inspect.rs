@@ -67,6 +67,7 @@ pub struct InspectReport {
     pub path: String,
     pub model_name: Option<String>,
     pub architecture: String,
+    pub has_chat_template: bool,
     pub gemma_variant: String,
     pub file_size_bytes: u64,
     pub n_layers: usize,
@@ -195,6 +196,7 @@ fn build_qwen4_report(
         path,
         model_name: cfg.model_name.clone(),
         architecture: cfg.arch.clone(),
+        has_chat_template: gguf.has_chat_template(),
         gemma_variant: variant_label,
         file_size_bytes,
         n_layers: cfg.n_trunk_layers,
@@ -308,6 +310,7 @@ fn build_inkling2_report(
         path,
         model_name: cfg.model_name.clone(),
         architecture: cfg.arch.clone(),
+        has_chat_template: gguf.has_chat_template(),
         gemma_variant: variant_label,
         file_size_bytes,
         n_layers: cfg.n_phys_layers,
@@ -420,6 +423,7 @@ fn build_gemma4_report(
         path,
         model_name: cfg.model_name.clone(),
         architecture: cfg.arch.clone(),
+        has_chat_template: gguf.has_chat_template(),
         gemma_variant: cfg.variant.name().to_string(),
         file_size_bytes,
         n_layers: cfg.n_layers,
@@ -606,6 +610,7 @@ mod tests {
         let ctx = 64;
         let report = build_report("mini_inkling2.gguf".to_string(), &gguf, ctx).unwrap();
         assert_eq!(report.architecture, "inkling2_loop");
+        assert!(!report.has_chat_template);
         assert!(report.gemma_variant.starts_with("Inkling2Loop"));
         assert_eq!(report.n_layers, spec.n_layers);
         assert_eq!(report.n_experts, spec.n_experts);

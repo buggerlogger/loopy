@@ -12,6 +12,35 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench"))
 import compare  # noqa: E402
 
 
+class BenchmarkSelectionTest(unittest.TestCase):
+    def test_literal_binary_paths_and_commands(self):
+        with tempfile.TemporaryDirectory() as work:
+            binary = Path(work) / "path with spaces" / "loopy.exe"
+            binary.parent.mkdir()
+            binary.touch()
+            self.assertEqual(compare.resolve_loopy_cmd(str(binary)), [str(binary.resolve())])
+        self.assertEqual(compare.resolve_loopy_cmd("cargo run --"), ["cargo", "run", "--"])
+
+    def test_default_prompts_follow_model_metadata(self):
+        cases = [
+            ("inkling2", False, "prompts_inkling2_base.json"),
+            ("inkling2_loop", True, "prompts_inkling2.json"),
+            ("qwen4exp", False, "prompts_qwen4.json"),
+            ("gemma4", True, "prompts.json"),
+        ]
+        for arch, template, suite in cases:
+            info = {"architecture": arch, "has_chat_template": template}
+            with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 0, stdout=json.dumps(info))) as run:
+                model = compare.model_info(["loopy"], Path("renamed.gguf"))
+                self.assertEqual(run.call_args.args[0], ["loopy", "inspect", "renamed.gguf", "--json"])
+            path = compare.default_prompts(model)
+            self.assertEqual(path.name, suite)
+            self.assertTrue(path.is_file())
+        with self.assertRaisesRegex(ValueError, "prompts-json"):
+            compare.default_prompts({"architecture": "inkling2"})
+
+
 class TokenParityTest(unittest.TestCase):
     def setUp(self):
         self.base = dict(
