@@ -234,11 +234,15 @@ fn prompt_bytes_error_message(state: &AppState, text: &str) -> String {
     )
 }
 
-/// What a streaming response does next.
+/// A successful generation must end with an explicit completion event.
+async fn engine_event(rx: &mut UnboundedReceiver<StreamEvent>) -> StreamEvent {
+    rx.recv().await.unwrap_or_else(|| {
+        StreamEvent::Error("Inference worker stopped before completing the request.".into())
+    })
+}
+
 enum StreamStep {
     Event(StreamEvent),
-    /// The worker dropped its sender without a `Done` event.
-    Finished,
     TimedOut,
     /// The SSE receiver is gone, which is how a client disconnect shows up here.
     ClientGone,
@@ -256,9 +260,8 @@ async fn next_stream_step(
     tokio::select! {
         biased;
         _ = sse_tx.closed() => StreamStep::ClientGone,
-        next = tokio::time::timeout_at(deadline, rx.recv()) => match next {
-            Ok(Some(ev)) => StreamStep::Event(ev),
-            Ok(None) => StreamStep::Finished,
+        next = tokio::time::timeout_at(deadline, engine_event(rx)) => match next {
+            Ok(ev) => StreamStep::Event(ev),
             Err(_) => StreamStep::TimedOut,
         },
     }
@@ -870,18 +873,12 @@ async fn collect_openai_chat_json(
     let mut content = String::new();
     let mut reasoning = String::new();
     let mut tool_calls: Vec<OpenAiToolCallOut> = Vec::new();
-    let mut prompt_tokens = 0usize;
-    let mut completion_tokens = 0usize;
-    let mut finish_reason = StopReason::Stop;
-    let mut ttft_ms = 0.0;
-    let mut decode_tok_s = 0.0;
 
     let deadline = tokio::time::Instant::now() + timeout;
 
-    loop {
-        let ev = match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(ev)) => ev,
-            Ok(None) => break,
+    let (finish_reason, prompt_tokens, completion_tokens, ttft_ms, decode_tok_s) = loop {
+        let ev = match tokio::time::timeout_at(deadline, engine_event(&mut rx)).await {
+            Ok(ev) => ev,
             Err(_) => {
                 return openai_error(
                     StatusCode::GATEWAY_TIMEOUT,
@@ -917,12 +914,7 @@ async fn collect_openai_chat_json(
                         ParsedEvent::ToolCall(tc) => tool_calls.push(to_openai_tool_call(tc)),
                     }
                 }
-                finish_reason = fr;
-                prompt_tokens = pt;
-                completion_tokens = ct;
-                ttft_ms = t;
-                decode_tok_s = d;
-                break;
+                break (fr, pt, ct, t, d);
             }
             StreamEvent::Error(e) => {
                 return openai_error(
@@ -933,7 +925,7 @@ async fn collect_openai_chat_json(
                 );
             }
         }
-    }
+    };
 
     let reason_str = openai_finish_reason(finish_reason, !tool_calls.is_empty());
     let content_val: Value = if content.is_empty() && !tool_calls.is_empty() {
@@ -1039,16 +1031,11 @@ fn stream_openai_chat_sse(
             }
         };
 
-        let mut finish_reason = StopReason::Stop;
-        let mut prompt_tokens = 0usize;
-        let mut completion_tokens = 0usize;
-        let mut saw_done = false;
         let deadline = tokio::time::Instant::now() + timeout;
 
-        loop {
+        let (finish_reason, prompt_tokens, completion_tokens) = loop {
             let ev = match next_stream_step(&mut rx, &sse_tx, deadline).await {
                 StreamStep::Event(ev) => ev,
-                StreamStep::Finished => break,
                 StreamStep::ClientGone => return,
                 StreamStep::TimedOut => {
                     send_json(json!({
@@ -1058,7 +1045,6 @@ fn stream_openai_chat_sse(
                             "code": "request_timeout",
                         }
                     }));
-                    let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
                     return;
                 }
             };
@@ -1076,11 +1062,7 @@ fn stream_openai_chat_sse(
                     stop_sequence: _,
                 } => {
                     emit_events(parser.finish(), &mut tool_idx);
-                    finish_reason = fr;
-                    prompt_tokens = pt;
-                    completion_tokens = ct;
-                    saw_done = true;
-                    break;
+                    break (fr, pt, ct);
                 }
                 StreamEvent::Error(e) => {
                     send_json(json!({
@@ -1090,15 +1072,10 @@ fn stream_openai_chat_sse(
                             "code": "engine_error",
                         }
                     }));
-                    let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
                     return;
                 }
             }
-        }
-
-        if !saw_done {
-            emit_events(parser.finish(), &mut tool_idx);
-        }
+        };
 
         let reason_str = openai_finish_reason(finish_reason, tool_idx > 0);
         send_json(json!({
@@ -1154,18 +1131,13 @@ fn stream_completions_sse(
             let _ = sse_tx.send(Ok(Event::default().data(v.to_string())));
         };
         let deadline = tokio::time::Instant::now() + timeout;
-        let mut prompt_tokens = 0usize;
-        let mut completion_tokens = 0usize;
-        let mut finish_reason = StopReason::Stop;
 
-        loop {
+        let (finish_reason, prompt_tokens, completion_tokens) = loop {
             let ev = match next_stream_step(&mut rx, &sse_tx, deadline).await {
                 StreamStep::Event(ev) => ev,
-                StreamStep::Finished => break,
                 StreamStep::ClientGone => return,
                 StreamStep::TimedOut => {
                     send_json(json!({ "error": { "message": "Request timed out.", "type": "timeout_error" } }));
-                    let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
                     return;
                 }
             };
@@ -1185,18 +1157,14 @@ fn stream_completions_sse(
                     completion_tokens: ct,
                     ..
                 } => {
-                    finish_reason = fr;
-                    prompt_tokens = pt;
-                    completion_tokens = ct;
-                    break;
+                    break (fr, pt, ct);
                 }
                 StreamEvent::Error(e) => {
                     send_json(json!({ "error": { "message": e, "type": "server_error" } }));
-                    let _ = sse_tx.send(Ok(Event::default().data("[DONE]")));
                     return;
                 }
             }
-        }
+        };
 
         let reason_str = openai_finish_reason(finish_reason, false);
         let mut final_chunk = json!({
@@ -1327,7 +1295,7 @@ pub async fn completions(
     let id = format!("cmpl-loopy-{req_seq}");
     let created = unix_timestamp();
 
-    let (tx, mut rx) = unbounded_channel::<StreamEvent>();
+    let (tx, rx) = unbounded_channel::<StreamEvent>();
     if let Err(err_msg) = dispatch_job(
         &state.backend,
         &state.metrics,
@@ -1355,19 +1323,22 @@ pub async fn completions(
     if stream {
         return stream_completions_sse(rx, id, created, req_model, include_usage, timeout);
     }
+    collect_completions_json(rx, id, created, req_model, timeout).await
+}
 
+async fn collect_completions_json(
+    mut rx: UnboundedReceiver<StreamEvent>,
+    id: String,
+    created: u64,
+    req_model: String,
+    timeout: Duration,
+) -> Response {
     let deadline = tokio::time::Instant::now() + timeout;
     let mut text = String::new();
-    let mut prompt_tokens = 0usize;
-    let mut completion_tokens = 0usize;
-    let mut finish_reason = StopReason::Stop;
-    let mut ttft_ms = 0.0;
-    let mut decode_tok_s = 0.0;
 
-    loop {
-        let ev = match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(ev)) => ev,
-            Ok(None) => break,
+    let (finish_reason, prompt_tokens, completion_tokens, ttft_ms, decode_tok_s) = loop {
+        let ev = match tokio::time::timeout_at(deadline, engine_event(&mut rx)).await {
+            Ok(ev) => ev,
             Err(_) => {
                 return openai_error(
                     StatusCode::GATEWAY_TIMEOUT,
@@ -1387,12 +1358,7 @@ pub async fn completions(
                 decode_tok_s: d,
                 ..
             } => {
-                finish_reason = fr;
-                prompt_tokens = pt;
-                completion_tokens = ct;
-                ttft_ms = t;
-                decode_tok_s = d;
-                break;
+                break (fr, pt, ct, t, d);
             }
             StreamEvent::Error(e) => {
                 return openai_error(
@@ -1403,7 +1369,7 @@ pub async fn completions(
                 );
             }
         }
-    }
+    };
 
     let payload = json!({
         "id": id,
@@ -1659,6 +1625,7 @@ pub async fn anthropic_messages(
 
     let req_seq = state.req_counter.fetch_add(1, Ordering::Relaxed);
     let msg_id = format!("msg_loopy_{req_seq}");
+    let input_tokens = prompt_tokens.len();
 
     let (tx, rx) = unbounded_channel::<StreamEvent>();
     if let Err(err_msg) = dispatch_job(
@@ -1682,7 +1649,7 @@ pub async fn anthropic_messages(
     let parser = AssistantOutputParser::new(initially_thinking, tool_schemas);
 
     if stream {
-        return stream_anthropic_sse(rx, msg_id, req_model, timeout, parser).into_response();
+        return stream_anthropic_sse(rx, msg_id, req_model, input_tokens, timeout, parser).into_response();
     }
 
     collect_anthropic_json(rx, msg_id, req_model, timeout, parser).await
@@ -1698,19 +1665,12 @@ async fn collect_anthropic_json(
     let mut reasoning = String::new();
     let mut content = String::new();
     let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
-    let mut prompt_tokens = 0usize;
-    let mut completion_tokens = 0usize;
-    let mut finish_reason = StopReason::Stop;
-    let mut stop_sequence = None;
-    let mut ttft_ms = 0.0;
-    let mut decode_tok_s = 0.0;
 
     let deadline = tokio::time::Instant::now() + timeout;
 
-    loop {
-        let ev = match tokio::time::timeout_at(deadline, rx.recv()).await {
-            Ok(Some(ev)) => ev,
-            Ok(None) => break,
+    let (finish_reason, prompt_tokens, completion_tokens, ttft_ms, decode_tok_s, stop_sequence) = loop {
+        let ev = match tokio::time::timeout_at(deadline, engine_event(&mut rx)).await {
+            Ok(ev) => ev,
             Err(_) => {
                 return anthropic_error(
                     StatusCode::GATEWAY_TIMEOUT,
@@ -1744,19 +1704,13 @@ async fn collect_anthropic_json(
                         ParsedEvent::ToolCall(tc) => tool_calls.push(tc),
                     }
                 }
-                finish_reason = fr;
-                prompt_tokens = pt;
-                completion_tokens = ct;
-                ttft_ms = t;
-                decode_tok_s = d;
-                stop_sequence = ss;
-                break;
+                break (fr, pt, ct, t, d, ss);
             }
             StreamEvent::Error(e) => {
                 return anthropic_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e);
             }
         }
-    }
+    };
 
     let mut blocks = Vec::new();
     if !reasoning.is_empty() {
@@ -1803,6 +1757,7 @@ fn stream_anthropic_sse(
     mut rx: UnboundedReceiver<StreamEvent>,
     id: String,
     model: String,
+    input_tokens: usize,
     timeout: Duration,
     mut parser: AssistantOutputParser,
 ) -> Response {
@@ -1825,7 +1780,7 @@ fn stream_anthropic_sse(
                     "content": [],
                     "stop_reason": null,
                     "stop_sequence": null,
-                    "usage": { "input_tokens": 0, "output_tokens": 0 }
+                    "usage": { "input_tokens": input_tokens, "output_tokens": 0 }
                 }
             }),
         );
@@ -1934,16 +1889,11 @@ fn stream_anthropic_sse(
             }
         };
 
-        let mut finish_reason = StopReason::Stop;
-        let mut completion_tokens = 0usize;
-        let mut stop_sequence = None;
-        let mut saw_done = false;
         let deadline = tokio::time::Instant::now() + timeout;
 
-        loop {
+        let (finish_reason, completion_tokens, stop_sequence) = loop {
             let ev = match next_stream_step(&mut rx, &sse_tx, deadline).await {
                 StreamStep::Event(ev) => ev,
-                StreamStep::Finished => break,
                 StreamStep::ClientGone => return,
                 StreamStep::TimedOut => {
                     close_open(&mut open_block);
@@ -1966,11 +1916,7 @@ fn stream_anthropic_sse(
                     ..
                 } => {
                     emit_parsed(parser.finish());
-                    finish_reason = fr;
-                    completion_tokens = ct;
-                    stop_sequence = ss;
-                    saw_done = true;
-                    break;
+                    break (fr, ct, ss);
                 }
                 StreamEvent::Error(e) => {
                     close_open(&mut open_block);
@@ -1984,11 +1930,8 @@ fn stream_anthropic_sse(
                     return;
                 }
             }
-        }
+        };
 
-        if !saw_done {
-            emit_parsed(parser.finish());
-        }
         close_open(&mut open_block);
 
         if next_index == 0 {
@@ -2054,7 +1997,7 @@ mod tests {
         let (cmpl_tx, cmpl_rx) = unbounded_channel();
         let cmpl = stream_completions_sse(cmpl_rx, "cmpl-1".into(), 0, "m".into(), true, timeout);
         let (ant_tx, ant_rx) = unbounded_channel();
-        let ant = stream_anthropic_sse(ant_rx, "msg_1".into(), "m".into(), timeout, parser());
+        let ant = stream_anthropic_sse(ant_rx, "msg_1".into(), "m".into(), 3, timeout, parser());
         vec![
             ("chat", (chat_tx, chat)),
             ("completions", (cmpl_tx, cmpl)),
@@ -2117,6 +2060,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupted_streams_report_an_error_without_a_success_marker() {
+        for (name, (tx, resp)) in streaming_responses(Duration::from_secs(5)) {
+            tx.send(StreamEvent::Delta("partial".into())).unwrap();
+            drop(tx);
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let text = String::from_utf8_lossy(&body);
+            assert!(text.contains("Inference worker stopped"), "{name}: {text}");
+            assert!(!text.contains("[DONE]") && !text.contains("message_stop"), "{name}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_json_responses_never_return_partial_success() {
+        let timeout = Duration::from_secs(5);
+        let interrupted = || {
+            let (tx, rx) = unbounded_channel();
+            tx.send(StreamEvent::Delta("partial answer".into())).unwrap();
+            rx
+        };
+        let id = || "test".to_string();
+        let responses = [
+            collect_openai_chat_json(interrupted(), id(), 0, id(), timeout, parser()).await,
+            collect_completions_json(interrupted(), id(), 0, id(), timeout).await,
+            collect_anthropic_json(interrupted(), id(), id(), timeout, parser()).await,
+        ];
+        for resp in responses {
+            assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+            let text = String::from_utf8_lossy(&body);
+            assert!(text.contains("Inference worker stopped"));
+            assert!(!text.contains("partial answer"));
+        }
+    }
+
+    #[tokio::test]
     async fn stream_with_a_live_client_runs_to_the_end() {
         for (name, (tx, resp)) in streaming_responses(Duration::from_secs(3600)) {
             tx.send(StreamEvent::Delta("hello".into())).unwrap();
@@ -2125,6 +2103,10 @@ mod tests {
             let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
             let text = String::from_utf8_lossy(&body);
             assert!(text.contains("hello") && text.contains(" world"), "{name}: {text}");
+            if name == "anthropic" {
+                assert!(text.contains(r#""input_tokens":3"#), "{text}");
+                assert!(text.contains(r#""output_tokens":2"#), "{text}");
+            }
             let end = if name == "anthropic" { "message_stop" } else { "[DONE]" };
             assert!(text.contains(end), "{name}: {text}");
         }

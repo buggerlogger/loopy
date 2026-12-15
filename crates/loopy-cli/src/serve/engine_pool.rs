@@ -311,11 +311,17 @@ pub async fn dispatch_job(
             tokio::spawn(async move {
                 let guard_rt = runtime.lock_owned().await;
                 let _active = ActiveMetricGuard::acquire_from_queue(&metrics);
-                let _ = tokio::task::spawn_blocking(move || {
+                let tx = job.tx.clone();
+                let worker_metrics = Arc::clone(&metrics);
+                let result = tokio::task::spawn_blocking(move || {
                     let mut rt = guard_rt;
-                    run_gemma_single_job(&mut rt, spec_mode, draft_len, &metrics, job);
+                    run_gemma_single_job(&mut rt, spec_mode, draft_len, &worker_metrics, job);
                 })
                 .await;
+                if result.is_err() {
+                    metrics.total_errors.fetch_add(1, Ordering::Relaxed);
+                    let _ = tx.send(StreamEvent::Error("Inference worker failed.".into()));
+                }
             });
             Ok(())
         }
